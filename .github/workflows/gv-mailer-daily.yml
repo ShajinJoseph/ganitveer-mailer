@@ -6,8 +6,10 @@ name: GanitVeer Daily Mailer
 
 on:
   schedule:
-    # 00:37 UTC = 06:07 AM IST (off-the-hour minute reduces scheduling delay).
-    - cron: "37 0 * * *"
+    # Batch 1 — 21:37 UTC = targets 09:30 AM IST delivery (accounting for ~6h30m GitHub Actions queue delay).
+    - cron: "37 21 * * *"
+    # Batch 2 — 03:37 UTC = targets 03:30 PM IST delivery (~6h gap after Batch 1 lands).
+    - cron: "37 3 * * *"
   workflow_dispatch: {}
 
 jobs:
