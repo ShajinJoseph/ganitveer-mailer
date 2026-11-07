@@ -310,6 +310,10 @@ def _run_single_domain(base, headers, domain_name) -> int:
     daily_cap = int(domain.get("daily_cap") or 0)
     today_sends = int(domain.get("today_sends") or 0)
     remaining = max(0, daily_cap - today_sends)
+    # Cap each batch run so a 200/day domain finishes well inside the
+    # workflow timeout; overridable from the workflow via MAX_PER_RUN.
+    max_per_run = int(_env("MAX_PER_RUN", "100") or "100")
+    limit = min(remaining, max_per_run)
     if remaining <= 0:
         print(f"[github-mailer] domain {domain_name} at daily cap ({today_sends}/{daily_cap}) - nothing to do")
         return 0
@@ -322,7 +326,7 @@ def _run_single_domain(base, headers, domain_name) -> int:
     shard_count = int(shard_count_raw) if shard_count_raw else None
 
     try:
-        pending = _fetch_pending(base, headers, limit=remaining,
+        pending = _fetch_pending(base, headers, limit=limit,
                                  shard=shard, shard_count=shard_count)
     except Exception as e:
         print(f"[github-mailer] FATAL: could not fetch pending schools: {e}")
@@ -332,7 +336,8 @@ def _run_single_domain(base, headers, domain_name) -> int:
         return 0
 
     shard_note = f", shard {shard}/{shard_count}" if shard is not None and shard_count else ""
-    print(f"[github-mailer] domain {domain_name}: sending {len(pending)} (remaining cap {remaining}{shard_note}).")
+    print(f"[github-mailer] domain {domain_name}: sending {len(pending)} "
+          f"(remaining cap {remaining}, per-run cap {max_per_run}{shard_note}).")
     sent, failed, _ = _send_batch(base, headers, pending, domain, did_smtp=False)
     print(f"[github-mailer] Done ({domain_name}). sent={sent} failed={failed}")
     return 0

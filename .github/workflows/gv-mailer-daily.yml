@@ -68,6 +68,7 @@ jobs:
           MAILER_DOMAIN: ${{ matrix.domain }}
           MAILER_SHARD: ${{ matrix.shard }}
           MAILER_SHARD_COUNT: 9
+          MAX_PER_RUN: "100"
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
