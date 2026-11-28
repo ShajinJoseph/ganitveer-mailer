@@ -1,0 +1,46 @@
+name: Exam Reminder Blast
+
+# Manual exam reminder blasts for confirmed Season 1 registrants. Each run sends
+# ONE phase; run it three times, once per phase, at the scheduled times:
+#
+#   t1  -> 28 Nov evening   "tomorrow, 29th November"
+#   day -> 29 Nov morning   "today"
+#   pre -> 29 Nov ~4 PM     "today — starting at 5 PM"
+#
+# The loop and pacing live in exam_reminder_outreach.py, which calls
+# POST /api/exam-reminder-notify once per registrant. Deliberately NEVER
+# scheduled: every phase is a manual workflow_dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: 'Which blast to send'
+        required: true
+        type: choice
+        options:
+          - t1
+          - day
+          - pre
+
+# Never let two runs overlap. Queue rather than cancel so a slow blast finishes.
+concurrency:
+  group: exam-reminder
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: Run exam reminder blast
+        env:
+          GV_ADMIN_URL: ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
+          PHASE: ${{ inputs.phase }}
+        run: python exam_reminder_outreach.py
