@@ -1,0 +1,58 @@
+name: Season 1 Gift Dispatch Notification
+
+# One-shot manual update telling Season 1 confirmed registrants that their
+# child's participation gift is being packed. Sends WhatsApp
+# (season1_gift_packing_update) + email with 8-70s pacing between sends.
+# Never schedule this.
+#
+# `season` is pinned explicitly because the recipients endpoint falls back to
+# the ACTIVE season when no ?season= is given. Without it, a run after Season 2
+# opened would send the Season 1 gift update to Season 2 registrants.
+#
+# Uses its own concurrency group: this is a different message to a logically
+# distinct cohort, so it should not queue behind the results notification.
+
+on:
+  workflow_dispatch:
+    inputs:
+      season:
+        description: 'Season whose confirmed registrants receive the gift packing update'
+        required: false
+        default: '1'
+        type: string
+      send_channels:
+        description: 'Channels to send on'
+        required: false
+        default: both
+        type: choice
+        options:
+          - both
+          - whatsapp
+
+# Separate from results-notify on purpose. Queue rather than cancel.
+concurrency:
+  group: gift-dispatch-notify
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: Run Season 1 gift dispatch notification
+        env:
+          GV_ADMIN_URL:              ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET:            ${{ secrets.GV_CRON_SECRET }}
+          WHATSAPP_ACCESS_TOKEN:     ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID:  ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          ZEPTO_API_TOKEN:           ${{ secrets.ZEPTO_API_TOKEN }}
+          ZEPTO_FROM_ADDRESS:        ${{ secrets.ZEPTO_FROM_ADDRESS }}
+          ZEPTO_FROM_NAME:           ${{ secrets.ZEPTO_FROM_NAME }}
+          RESULTS_SEASON:            ${{ inputs.season || '1' }}
+          SEND_CHANNELS:             ${{ inputs.send_channels || 'both' }}
+        run: python gift_dispatch_notify.py
