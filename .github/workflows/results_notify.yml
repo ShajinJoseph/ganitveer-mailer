@@ -1,11 +1,21 @@
 name: Season 1 Results Notification
 
 # One-shot manual blast sent after the results lock is opened via SQL at midnight.
-# Sends WhatsApp (results_published_v3) + email to all 242 confirmed Season 1
-# registrants with 8-70s pacing between sends. Never schedule this.
+# Sends WhatsApp (results_published_v3) + email to the confirmed registrants of
+# the selected season with 8-70s pacing between sends. Never schedule this.
+#
+# `season` is pinned explicitly because the recipients endpoint falls back to
+# the ACTIVE season when no ?season= is given. Without it, a re-run after
+# Season 2 opened would email Season 2 parents that "Season 1 results are live".
 
 on:
   workflow_dispatch:
+    inputs:
+      season:
+        description: 'Season whose confirmed registrants receive the results email/WhatsApp'
+        required: false
+        default: '1'
+        type: string
 
 # Never let two runs overlap. Queue rather than cancel so a slow blast finishes.
 concurrency:
@@ -31,4 +41,5 @@ jobs:
           ZEPTO_API_TOKEN:           ${{ secrets.ZEPTO_API_TOKEN }}
           ZEPTO_FROM_ADDRESS:        ${{ secrets.ZEPTO_FROM_ADDRESS }}
           ZEPTO_FROM_NAME:           ${{ secrets.ZEPTO_FROM_NAME }}
+          RESULTS_SEASON:            ${{ inputs.season || '1' }}
         run: python results_outreach.py

@@ -2,8 +2,9 @@
 """
 GanitVeer Season 1 Results Notification — Registrant Outreach
 
-Fetches confirmed Season 1 registrants from the admin API and sends each one
-a WhatsApp message and an email notifying them that results are live.
+Fetches the confirmed registrants of RESULTS_SEASON (default 1) from the admin
+API and sends each one a WhatsApp message and an email notifying them that
+results are live.
 
 Sends are made directly from the runner (Pattern B) — no monorepo endpoint
 involved. WhatsApp uses the approved Meta template results_published_v3 (en).
@@ -27,6 +28,10 @@ WA_PHONE_ID     = os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "")
 ZEPTO_TOKEN     = os.environ.get("ZEPTO_API_TOKEN", "")   # full "Zoho-enczapikey ..." value
 ZEPTO_FROM      = os.environ.get("ZEPTO_FROM_ADDRESS", "")
 ZEPTO_NAME      = os.environ.get("ZEPTO_FROM_NAME", "")
+# Pin the cohort. The recipients endpoint falls back to the ACTIVE season when
+# no ?season= is given, so without this a re-run after Season 2 opened would
+# send "Season 1 results are live" to Season 2 registrants.
+RESULTS_SEASON  = os.environ.get("RESULTS_SEASON", "1").strip()
 
 RECIPIENTS_PATH = "/api/admin/practice/notify-recipients"
 
@@ -68,25 +73,80 @@ def mask_email(email: str) -> str:
 
 
 def normalise_phone(phone: str) -> str:
-    """Return phone as 91XXXXXXXXXX (Indian mobile, 12 digits)."""
+    """Return phone as 91XXXXXXXXXX (Indian mobile, 12 digits).
+
+    Mirrors the shared monorepo helper (packages/whatsapp/src/index.ts
+    toRecipient): accept 12-digit 91..., 11-digit 0..., and bare 10-digit
+    numbers, and fall back to the last 10 digits. The previous version left an
+    11-digit 0-prefixed number unchanged, which Meta rejects or accepts then
+    fails asynchronously.
+    """
     digits = "".join(c for c in phone if c.isdigit())
-    if len(digits) == 10:
-        return "91" + digits
     if len(digits) == 12 and digits.startswith("91"):
         return digits
+    if len(digits) == 11 and digits.startswith("0"):
+        return "91" + digits[1:]
+    if len(digits) == 10:
+        return "91" + digits
+    if len(digits) > 10:
+        return "91" + digits[-10:]
     return digits
+
+
+def redact_phone(text: str, number: str) -> str:
+    """Keep Meta's error body, but never echo the full destination number."""
+    if not number:
+        return text
+    text = text.replace(number, mask_phone(number))
+    if len(number) > 10:
+        text = text.replace(number[-10:], "********" + number[-4:])
+    return text
+
+
+def redact_email(text: str, email: str) -> str:
+    """Keep the provider's error body, but not the full recipient address."""
+    return text.replace(email, mask_email(email)) if email else text
+
+
+def meta_response_detail(resp) -> tuple[str | None, str | None, str | None]:
+    """Return (message_id, error_code, error_message) from a Cloud API body."""
+    try:
+        body = resp.json()
+    except Exception:
+        return None, None, None
+    messages = body.get("messages") or []
+    if messages:
+        return messages[0].get("id"), None, None
+    error = body.get("error") or {}
+    return None, str(error.get("code") or ""), error.get("message")
 
 
 # -- Senders -----------------------------------------------------------------
 
-def send_whatsapp(phone: str, parent_name: str, child_name: str, roll_number: str) -> bool:
+def send_whatsapp(
+    phone: str,
+    parent_name: str,
+    child_name: str,
+    roll_number: str,
+    *,
+    raw_response: bool = False,
+) -> bool:
     """
     Send results notification via WhatsApp template results_published_v3 (en).
 
-    Template body (3 parameters):
+    Template body (3 body values here):
       {{1}} parent_name   — full name as registered
       {{2}} child_name    — full name as registered
       {{3}} roll_number   — e.g. GV01-0001
+
+    NOTE: the monorepo's shared sender (packages/whatsapp/src/index.ts) sends
+    only parent_name + child_name for this template. The live API accepted this
+    3-value payload for every send in the Dec 5-6 runs, so the count is not the
+    cause of the non-delivery — but see the recon report; confirm the approved
+    template's variable count before changing either side.
+
+    `raw_response=True` prints the full (phone-redacted) Meta response. It is
+    used only by whatsapp_test_send.py, never by the production blast.
     """
     number = normalise_phone(phone)
     payload = {
@@ -118,12 +178,28 @@ def send_whatsapp(phone: str, parent_name: str, child_name: str, roll_number: st
             json=payload,
             timeout=REQUEST_TIMEOUT,
         )
-        if resp.status_code in (200, 201):
-            print(f"  WhatsApp OK  -> {mask_phone(number)}")
+        message_id, error_code, error_message = meta_response_detail(resp)
+        if resp.status_code in (200, 201) and message_id:
+            # A wamid is not PII; logging it lets a future status webhook be
+            # correlated with this exact send. 200 alone only means "accepted".
+            print(f"  WhatsApp OK  -> {mask_phone(number)} (id {message_id})")
+            if raw_response:
+                print(f"    Meta HTTP {resp.status_code}: {redact_phone(resp.text, number)}")
             return True
+
+        if resp.status_code in (200, 201) and not message_id:
+            # 200 without a message id is not a successful send.
+            print(
+                f"  WhatsApp FAIL -> {mask_phone(number)}: HTTP {resp.status_code} "
+                f"with no message id"
+            )
         else:
-            print(f"  WhatsApp FAIL -> {mask_phone(number)}: {resp.status_code} {resp.text[:200]}")
-            return False
+            print(
+                f"  WhatsApp FAIL -> {mask_phone(number)}: HTTP {resp.status_code} "
+                f"code={error_code or '?'} {error_message or ''}".rstrip()
+            )
+        print(f"    Meta body: {redact_phone(resp.text[:500], number)}")
+        return False
     except Exception as e:
         print(f"  WhatsApp ERROR -> {mask_phone(number)}: {e}")
         return False
@@ -171,7 +247,10 @@ def send_email(email: str, parent_first: str, child_first: str, roll_number: str
             print(f"  Email OK     -> {mask_email(email)}")
             return True
         else:
-            print(f"  Email FAIL   -> {mask_email(email)}: {resp.status_code} {resp.text[:200]}")
+            print(
+                f"  Email FAIL   -> {mask_email(email)}: "
+                f"{resp.status_code} {redact_email(resp.text[:300], email)}"
+            )
             return False
     except Exception as e:
         print(f"  Email ERROR  -> {mask_email(email)}: {e}")
@@ -196,12 +275,16 @@ def main():
         fail("ZEPTO_FROM_ADDRESS is not set.")
     if not ZEPTO_NAME:
         fail("ZEPTO_FROM_NAME is not set.")
+    if not RESULTS_SEASON.isdigit() or int(RESULTS_SEASON) < 1:
+        fail(f"RESULTS_SEASON must be a positive integer; got {RESULTS_SEASON!r}.")
 
-    print("GanitVeer Season 1 Results Notification — fetching recipients...")
+    print(
+        f"GanitVeer Season {RESULTS_SEASON} Results Notification — fetching recipients..."
+    )
 
     try:
         resp = requests.get(
-            f"{ADMIN_URL}{RECIPIENTS_PATH}",
+            f"{ADMIN_URL}{RECIPIENTS_PATH}?season={RESULTS_SEASON}",
             headers={"x-cron-secret": CRON_SECRET},
             timeout=30,
         )
@@ -222,6 +305,8 @@ def main():
     sent_count = 0
     failed     = 0
     skipped    = 0
+    wa_sent = wa_failed = wa_skipped = 0
+    em_sent = em_failed = em_skipped = 0
 
     for i, reg in enumerate(registrations, 1):
         parent_name = reg.get("parentName", "")
@@ -244,8 +329,23 @@ def main():
 
         print(f"\n[{i}/{total}] {label} ...")
 
-        wa_ok = send_whatsapp(phone, parent_name, child_name, roll_number) if phone else False
-        em_ok = send_email(email, parent_first, child_first, roll_number) if email else False
+        if phone:
+            wa_ok = send_whatsapp(phone, parent_name, child_name, roll_number)
+            wa_sent += 1 if wa_ok else 0
+            wa_failed += 0 if wa_ok else 1
+        else:
+            wa_ok = False
+            wa_skipped += 1
+            print("  WhatsApp SKIP -> no phone number")
+
+        if email:
+            em_ok = send_email(email, parent_first, child_first, roll_number)
+            em_sent += 1 if em_ok else 0
+            em_failed += 0 if em_ok else 1
+        else:
+            em_ok = False
+            em_skipped += 1
+            print("  Email SKIP    -> no email address")
 
         if wa_ok or em_ok:
             sent_count += 1
@@ -259,12 +359,22 @@ def main():
             time.sleep(delay)
 
     print("\n" + "=" * 50)
+    print(f"Done. Recipients reached on at least one channel: {sent_count}/{total}")
     print(
-        f"Done. Sent: {sent_count} | Errors: {failed} | "
-        f"Skipped: {skipped} | Total: {total}"
+        f"  WhatsApp: sent {wa_sent} | failed {wa_failed} | "
+        f"skipped (no phone) {wa_skipped}"
     )
+    print(
+        f"  Email:    sent {em_sent} | failed {em_failed} | "
+        f"skipped (no email) {em_skipped}"
+    )
+    print(f"  Both channels failed: {failed} | No contact info: {skipped}")
 
-    if failed > 0:
+    # Fail the Action if EITHER channel had a real failure. Previously only a
+    # both-channels failure exited non-zero, so every WhatsApp 4xx/5xx was
+    # hidden by a successful email and the run stayed green. A record with no
+    # contact info at all is also fatal, as before.
+    if wa_failed or em_failed or skipped:
         sys.exit(1)
 
 

@@ -1,0 +1,51 @@
+name: WhatsApp Test Send (manual)
+
+# DIAGNOSTIC ONLY — sends a REAL WhatsApp message and never runs automatically.
+#
+# Sends the already-approved `results_published_v3` (en) template to the
+# numbers supplied at dispatch, through the exact same function the production
+# "Season 1 Results Notification" blast uses (results_outreach.send_whatsapp).
+# For every number it prints the raw Meta Cloud API response to the log:
+# HTTP status, the wamid message id, or the error code + message.
+#
+# Use it with our own phone numbers to answer one question: does Meta accept
+# the send (200 + wamid) and the phone still not receive it, or does Meta
+# return a 4xx such as 132000 (parameter mismatch), 131030 (recipient not
+# allowed), 132001 (template/language not found)?
+#
+# Never add a push/schedule trigger. Never commit phone numbers to the repo.
+on:
+  workflow_dispatch:
+    inputs:
+      phone_numbers:
+        description: 'Comma-separated destinations, e.g. 919876543210,9876543210 (no + needed)'
+        required: true
+        type: string
+
+concurrency:
+  group: whatsapp-test-send
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Send test WhatsApp and print the raw Meta response
+        env:
+          WHATSAPP_ACCESS_TOKEN:    ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          TEST_PHONE_NUMBERS:       ${{ inputs.phone_numbers }}
+        run: python whatsapp_test_send.py
