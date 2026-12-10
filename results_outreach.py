@@ -10,6 +10,11 @@ Sends are made directly from the runner (Pattern B) — no monorepo endpoint
 involved. WhatsApp uses the approved Meta template results_published_v3 (en).
 Email is sent via ZeptoMail REST API.
 
+SEND_CHANNELS selects the channels: "both" (default) sends WhatsApp + email;
+"whatsapp" sends WhatsApp only and never touches the email leg. The
+WhatsApp-only mode exists for the Season 1 catch-up send, where every parent
+had already received three duplicate emails while WhatsApp was blocked.
+
 Run via GitHub Actions workflow_dispatch only. Never schedule this — it is a
 one-shot blast fired manually after the results lock is opened via SQL.
 """
@@ -32,6 +37,13 @@ ZEPTO_NAME      = os.environ.get("ZEPTO_FROM_NAME", "")
 # no ?season= is given, so without this a re-run after Season 2 opened would
 # send "Season 1 results are live" to Season 2 registrants.
 RESULTS_SEASON  = os.environ.get("RESULTS_SEASON", "1").strip()
+# Which channels to send on: "both" (default, unchanged) or "whatsapp".
+# "whatsapp" exists because the Season 1 blast already emailed every parent
+# three times while WhatsApp was blocked by an unpaid WABA balance; re-running
+# the full workflow would send a 4th duplicate email just to reach them on
+# WhatsApp. In "whatsapp" mode the email leg is never called, never counted and
+# never logged — everything else (pacing, season pin, logging) is identical.
+SEND_CHANNELS   = os.environ.get("SEND_CHANNELS", "both").strip().lower()
 
 RECIPIENTS_PATH = "/api/admin/practice/notify-recipients"
 
@@ -269,17 +281,23 @@ def main():
         fail("WHATSAPP_ACCESS_TOKEN is not set.")
     if not WA_PHONE_ID:
         fail("WHATSAPP_PHONE_NUMBER_ID is not set.")
-    if not ZEPTO_TOKEN:
-        fail("ZEPTO_API_TOKEN is not set.")
-    if not ZEPTO_FROM:
-        fail("ZEPTO_FROM_ADDRESS is not set.")
-    if not ZEPTO_NAME:
-        fail("ZEPTO_FROM_NAME is not set.")
+    if SEND_CHANNELS not in ("both", "whatsapp"):
+        fail(f"SEND_CHANNELS must be 'both' or 'whatsapp'; got {SEND_CHANNELS!r}.")
+    send_email_enabled = SEND_CHANNELS == "both"
+    if send_email_enabled:
+        if not ZEPTO_TOKEN:
+            fail("ZEPTO_API_TOKEN is not set.")
+        if not ZEPTO_FROM:
+            fail("ZEPTO_FROM_ADDRESS is not set.")
+        if not ZEPTO_NAME:
+            fail("ZEPTO_FROM_NAME is not set.")
     if not RESULTS_SEASON.isdigit() or int(RESULTS_SEASON) < 1:
         fail(f"RESULTS_SEASON must be a positive integer; got {RESULTS_SEASON!r}.")
 
+    channel_label = "WhatsApp only" if not send_email_enabled else "WhatsApp + email"
     print(
-        f"GanitVeer Season {RESULTS_SEASON} Results Notification — fetching recipients..."
+        f"GanitVeer Season {RESULTS_SEASON} Results Notification "
+        f"({channel_label}) — fetching recipients..."
     )
 
     try:
@@ -321,10 +339,13 @@ def main():
         child_first  = child_name.split()[0] if child_name else ""
         label = f"{roll_number or 'no-roll'} — {child_first or 'unknown'} ({parent_first or 'unknown'})"
 
-        if not phone and not email:
+        if not phone and (not email or not send_email_enabled):
+            # In whatsapp-only mode an email address is not a usable channel, so
+            # a record without a phone is unreachable and must fail the run.
+            reason = "no contact info" if not phone and not email else "no phone number"
             skipped += 1
             failed  += 1
-            print(f"\n[{i}/{total}] SKIPPED: no contact info ({label})")
+            print(f"\n[{i}/{total}] SKIPPED: {reason} ({label})")
             continue
 
         print(f"\n[{i}/{total}] {label} ...")
@@ -338,20 +359,28 @@ def main():
             wa_skipped += 1
             print("  WhatsApp SKIP -> no phone number")
 
-        if email:
-            em_ok = send_email(email, parent_first, child_first, roll_number)
-            em_sent += 1 if em_ok else 0
-            em_failed += 0 if em_ok else 1
+        if send_email_enabled:
+            if email:
+                em_ok = send_email(email, parent_first, child_first, roll_number)
+                em_sent += 1 if em_ok else 0
+                em_failed += 0 if em_ok else 1
+            else:
+                em_ok = False
+                em_skipped += 1
+                print("  Email SKIP    -> no email address")
         else:
+            # WhatsApp-only run: the email leg is not attempted, counted or logged.
             em_ok = False
-            em_skipped += 1
-            print("  Email SKIP    -> no email address")
 
         if wa_ok or em_ok:
             sent_count += 1
         else:
             failed += 1
-            print(f"  FAIL both channels [{label}]")
+            print(
+                f"  FAIL both channels [{label}]"
+                if send_email_enabled
+                else f"  FAIL WhatsApp [{label}]"
+            )
 
         if i < total:
             delay = random_delay()
@@ -359,15 +388,23 @@ def main():
             time.sleep(delay)
 
     print("\n" + "=" * 50)
-    print(f"Done. Recipients reached on at least one channel: {sent_count}/{total}")
+    reached_label = (
+        "Recipients reached on at least one channel"
+        if send_email_enabled
+        else "Recipients reached on WhatsApp"
+    )
+    print(f"Done. {reached_label}: {sent_count}/{total}")
     print(
         f"  WhatsApp: sent {wa_sent} | failed {wa_failed} | "
         f"skipped (no phone) {wa_skipped}"
     )
-    print(
-        f"  Email:    sent {em_sent} | failed {em_failed} | "
-        f"skipped (no email) {em_skipped}"
-    )
+    if send_email_enabled:
+        print(
+            f"  Email:    sent {em_sent} | failed {em_failed} | "
+            f"skipped (no email) {em_skipped}"
+        )
+    else:
+        print("  Email:    not attempted (SEND_CHANNELS=whatsapp)")
     print(f"  Both channels failed: {failed} | No contact info: {skipped}")
 
     # Fail the Action if EITHER channel had a real failure. Previously only a

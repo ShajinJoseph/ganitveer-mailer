@@ -1,0 +1,57 @@
+name: Season 1 Results Notification (WhatsApp only)
+
+# WhatsApp-only variant of "Season 1 Results Notification".
+#
+# Why this exists: the full results workflow ran three times on Dec 5-6 while
+# WhatsApp was silently blocked by an unpaid WhatsApp Business billing balance.
+# Email delivered on every run, so every parent already has three duplicate
+# "results are live" emails. Re-running the full workflow would send a fourth
+# just to finally reach them on WhatsApp. This workflow sends WhatsApp only.
+#
+# It runs the SAME script (results_outreach.py) with SEND_CHANNELS=whatsapp, so
+# pacing (8-70s between recipients), season pinning, phone normalisation and
+# wamid/error-code logging are identical to the full workflow. The email leg is
+# never called, counted or logged.
+#
+# `season` is pinned explicitly for the same reason as the full workflow: the
+# recipients endpoint falls back to the ACTIVE season when no ?season= is given.
+#
+# Shares the `results-notify` concurrency group with the full workflow so the
+# two can never run against the same cohort at the same time.
+
+on:
+  workflow_dispatch:
+    inputs:
+      season:
+        description: 'Season whose confirmed registrants receive the results WhatsApp'
+        required: false
+        default: '1'
+        type: string
+
+# Same group as results_notify.yml — deliberately shared, do not rename.
+concurrency:
+  group: results-notify
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      - name: Run results notification blast (WhatsApp only)
+        env:
+          GV_ADMIN_URL:              ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET:            ${{ secrets.GV_CRON_SECRET }}
+          WHATSAPP_ACCESS_TOKEN:     ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID:  ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          ZEPTO_API_TOKEN:           ${{ secrets.ZEPTO_API_TOKEN }}
+          ZEPTO_FROM_ADDRESS:        ${{ secrets.ZEPTO_FROM_ADDRESS }}
+          ZEPTO_FROM_NAME:           ${{ secrets.ZEPTO_FROM_NAME }}
+          RESULTS_SEASON:            ${{ inputs.season || '1' }}
+          SEND_CHANNELS:             whatsapp
+        run: python results_outreach.py
