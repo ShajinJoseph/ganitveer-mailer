@@ -20,6 +20,7 @@ is copied inline so the runner needs only `requests` (stdlib covers the rest).
 
 Env vars:
   RAILWAY_API_URL, CRON_SECRET,
+  GV_ADMIN_URL, GV_CRON_SECRET,
   SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, FROM_EMAIL, FROM_NAME
   (SMTP_PORT is no longer used: the connection is SSL, hardcoded to port 465.)
 """
@@ -31,11 +32,17 @@ import sys
 import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from typing import Optional
+from urllib.parse import quote
 
 import requests
 
 HTTP_TIMEOUT = 30
 SMTP_TIMEOUT = 30
+
+# Base URL for the parent-facing registration page. The per-school Ally code
+# is appended as ?ally=<code> so registrations can be attributed to the school.
+ALLY_REGISTER_BASE_URL = "https://ganitveer.com/register"
 
 
 # ===========================================================================
@@ -50,7 +57,7 @@ _CORE = """Through animated stories and video questions, children explore mathem
 For parents, the experience offers an individual skill report that helps them understand their child's strengths and areas to explore further.
 
 We would appreciate you taking a look at the experience and considering whether it would interest your school's families:
-https://ganitveer.com
+{register_url}
 
 What children receive
 * An individual skill report for every child who participates.
@@ -66,7 +73,11 @@ Participation details
 
 A fixed prize pool of ₹1,00,000 recognises six children: ₹50,000 for one GanitVeer Champion and ₹10,000 each for five GanitVeer Achievers. Every participant is appreciated, and no public rank list is published.
 
-Parents register directly through the website. School staff do not need to collect fees, manage registrations or invigilate."""
+Parents register directly through the website: {register_url}
+
+Your GanitVeer Ally code: {ally_code}
+
+School staff do not need to collect fees, manage registrations or invigilate."""
 
 _SIGNATURE = """Warm regards,
 Shajin Joseph
@@ -127,13 +138,16 @@ EMAIL_TEMPLATES = [
 ]
 
 
-def get_random_template(school_name: str, recipient_email: str = "") -> dict:
-    """Pick one of the ten templates at random and substitute the school name
-    and the per-recipient unsubscribe URL."""
+def get_random_template(school_name: str, recipient_email: str = "",
+                        register_url: str = "", ally_code: str = "") -> dict:
+    """Pick one of the ten templates at random and substitute the school name,
+    the per-recipient unsubscribe URL, the register link and the Ally code."""
     unsubscribe_url = f"https://ganitveer.com/unsubscribe?email={recipient_email}"
     template = random.choice(EMAIL_TEMPLATES)
     body = template["body"].replace("{school_name}", school_name)
     body = body.replace("{unsubscribe_url}", unsubscribe_url)
+    body = body.replace("{register_url}", register_url)
+    body = body.replace("{ally_code}", ally_code)
     return {"subject": template["subject"], "body": body}
 
 
@@ -160,6 +174,57 @@ def _mask_email(email: str) -> str:
     local, domain = email.split("@", 1)
     masked_local = local[:2] + "****" if len(local) > 2 else "****"
     return f"{masked_local}@{domain}"
+
+
+# ===========================================================================
+# Ally referral codes (GanitVeer admin app)
+# ===========================================================================
+
+def _issue_ally_code(school_name: str, city: str) -> Optional[str]:
+    """Get-or-create the GanitVeer Ally referral code for one institution.
+
+    Calls the admin app's idempotent /api/admin/ally-referral-codes endpoint,
+    so the same institution always resolves to the same code. Returns the code,
+    or None on any failure (missing config, missing city, network error,
+    non-2xx, malformed/empty response). Never raises: a missing code simply
+    means this school is retried on the next run.
+    """
+    admin_url = _env("GV_ADMIN_URL").rstrip("/")
+    cron_secret = _env("GV_CRON_SECRET")
+    if not admin_url or not cron_secret:
+        print("[github-mailer] WARNING: GV_ADMIN_URL or GV_CRON_SECRET is not set - "
+              "cannot issue Ally code")
+        return None
+    if not city:
+        print(f"[github-mailer] WARNING: no city for {school_name!r} - "
+              "cannot issue Ally code")
+        return None
+    try:
+        resp = requests.post(
+            f"{admin_url}/api/admin/ally-referral-codes",
+            headers={"X-Cron-Secret": cron_secret},
+            json={
+                "institutionName": school_name,
+                "city": city,
+                "sourceChannel": "cold_email",
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        resp.raise_for_status()
+        code = (resp.json() or {}).get("code")
+    except Exception as e:
+        print(f"[github-mailer] WARNING: Ally code request failed for "
+              f"{school_name!r}: {e}")
+        return None
+    if not code:
+        print(f"[github-mailer] WARNING: Ally code response had no code for "
+              f"{school_name!r}")
+        return None
+    return code
+
+
+def _build_register_url(code: str) -> str:
+    return f"{ALLY_REGISTER_BASE_URL}?ally={quote(code, safe='')}"
 
 
 # ===========================================================================
@@ -255,6 +320,15 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             failed += 1
             continue
 
+        # Issue the school's Ally code before sending. A missing code is not a
+        # send failure: skip this school for now and retry on the next run.
+        ally_code = _issue_ally_code(school_name, school.get("city") or "")
+        if not ally_code:
+            print(f"[github-mailer] school {school_id}: no Ally code issued - "
+                  "skipping this run")
+            continue
+        register_url = _build_register_url(ally_code)
+
         if did_smtp:
             # Non-uniform delay between sends - reduces server load
             delay = random.choice([
@@ -272,7 +346,9 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             print(f"[github-mailer] sleeping {delay:.1f}s before next send")
             time.sleep(delay)
 
-        template = get_random_template(school_name, to_email)
+        template = get_random_template(school_name, to_email,
+                                       register_url=register_url,
+                                       ally_code=ally_code)
         try:
             send_smtp(smtp, from_email, from_name, to_email,
                       template["subject"], template["body"])
