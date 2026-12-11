@@ -65,6 +65,8 @@ jobs:
         env:
           RAILWAY_API_URL: ${{ secrets.RAILWAY_API_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          GV_ADMIN_URL: ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
           MAILER_DOMAIN: ${{ matrix.domain }}
           MAILER_SHARD: ${{ matrix.shard }}
           MAILER_SHARD_COUNT: 9
