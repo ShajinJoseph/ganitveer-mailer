@@ -1,0 +1,47 @@
+name: GanitVeer Follow-up Mailer
+
+# Sends the single automatic follow-up to schools whose first cold email went
+# out at least gv_followup_delay_days ago and that haven't replied, bounced,
+# unsubscribed, or already received a follow-up. Runs daily at 05:00 UTC,
+# offset from the first-touch mailer batches (21:37/03:37 UTC), bounce parser
+# (02:00 UTC), and reply detector (04:15 UTC).
+# Follow-ups share the same per-domain daily cap budget as first-touch sends.
+
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  followup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: gv-followup-mailer
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run GanitVeer follow-up mailer
+        run: python followup_mailer.py
+        env:
+          RAILWAY_API_URL: ${{ secrets.RAILWAY_API_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          GV_ADMIN_URL: ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
+          MAX_PER_RUN: "100"
+          PARENT_BROCHURE_FORMAT: jpg
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
+          FROM_NAME: ${{ secrets.FROM_NAME }}
