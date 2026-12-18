@@ -66,6 +66,13 @@ ASSETS_DIR = ROOT_DIR / "assets"
 # Base URLs on the canonical www host (both apex and www resolve to www).
 ALLY_REGISTER_BASE_URL = "https://www.ganitveer.com/register"
 UNSUBSCRIBE_BASE_URL = "https://www.ganitveer.com/unsubscribe"
+# Public backend endpoint that accepts the RFC 8058 one-click POST (fixed
+# body `List-Unsubscribe=One-Click`) as well as rendering the GET confirm page.
+UNSUBSCRIBE_POST_BASE_URL = (
+    "https://gap-finder-ganitveer-production.up.railway.app"
+    "/api/gv-mailer/unsubscribe"
+)
+UNSUBSCRIBE_MAILTO = "contact@ganitveer.com"
 
 SEASON2_FIRST_TEMPLATE_ID = "s2_first_text_html"
 REQUIRED_PLACEHOLDERS = (
@@ -222,8 +229,29 @@ def render_first_outreach(school_name: str, register_url: str,
     }
 
 
-def _build_unsubscribe_url(recipient_email: str) -> str:
-    return f"{UNSUBSCRIBE_BASE_URL}?email={quote(recipient_email, safe='')}"
+def _build_unsubscribe_url(
+    recipient_email: str, base_url: str = UNSUBSCRIBE_BASE_URL
+) -> str:
+    return f"{base_url}?email={quote(recipient_email, safe='')}"
+
+
+def build_list_unsubscribe_headers(
+    recipient_email: str, unsubscribe_url: Optional[str] = None
+) -> dict:
+    """RFC 8058 List-Unsubscribe headers for every outgoing email.
+
+    The HTTPS URL points at the backend endpoint that accepts the RFC 8058
+    one-click POST body (`List-Unsubscribe=One-Click`) as well as rendering the
+    GET confirmation landing page. Built via the same URL helper as templates
+    (with the POST-capable base URL), so quoting cannot drift."""
+    url = (unsubscribe_url or "").strip() or _build_unsubscribe_url(
+        recipient_email, UNSUBSCRIBE_POST_BASE_URL
+    )
+    url = url.replace("\r", "").replace("\n", "")
+    return {
+        "List-Unsubscribe": f"<mailto:{UNSUBSCRIBE_MAILTO}>, <{url}>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    }
 
 
 # ===========================================================================
@@ -318,12 +346,14 @@ def _build_register_url(code: str) -> str:
 
 def send_smtp(smtp, from_email, from_name, to_email, subject, text_body,
               html_body=None, attachment_paths=None, in_reply_to=None,
-              references=None) -> str:
+              references=None, list_unsubscribe_url=None) -> str:
     """Build and send one email via SMTP SSL. Returns the generated Message-ID.
 
     Optional in_reply_to/references set threading headers for follow-ups (the
     original outbound Message-ID); the follow-up still gets its own new
-    Message-ID via make_msgid(domain=sender_domain)."""
+    Message-ID via make_msgid(domain=sender_domain). Every outgoing email
+    carries RFC 8058 List-Unsubscribe / List-Unsubscribe-Post headers pointing
+    at the backend one-click POST endpoint."""
     msg = MIMEMultipart("mixed")
     msg["Subject"] = subject
     msg["From"] = f"{from_name} <{from_email}>"
@@ -338,6 +368,10 @@ def send_smtp(smtp, from_email, from_name, to_email, subject, text_body,
         cleaned = str(value or "").strip().replace("\r", "").replace("\n", "")
         if cleaned:
             msg[header] = cleaned
+    for header, value in build_list_unsubscribe_headers(
+        to_email, list_unsubscribe_url
+    ).items():
+        msg[header] = value
 
     if html_body:
         alternative = MIMEMultipart("alternative")
@@ -629,6 +663,9 @@ def run_test_send(to_email: str, school_name: str, city: str) -> int:
         return 1
     register_url = _build_register_url(ally_code)
     unsubscribe_url = _build_unsubscribe_url(to_email)
+    list_unsubscribe_url = _build_unsubscribe_url(
+        to_email, UNSUBSCRIBE_POST_BASE_URL
+    )
 
     try:
         template = render_first_outreach(
@@ -652,6 +689,7 @@ def run_test_send(to_email: str, school_name: str, city: str) -> int:
             template["text_body"],
             html_body=template["html_body"],
             attachment_paths=attachment_paths,
+            list_unsubscribe_url=list_unsubscribe_url,
         )
     except Exception as e:
         print(f"{TEST_SEND_PREFIX} failed to send to {to_email}: "
@@ -753,6 +791,9 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             continue
         register_url = _build_register_url(ally_code)
         unsubscribe_url = _build_unsubscribe_url(to_email)
+        list_unsubscribe_url = _build_unsubscribe_url(
+            to_email, UNSUBSCRIBE_POST_BASE_URL
+        )
 
         try:
             template = render_first_outreach(
@@ -776,7 +817,8 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             message_id = send_smtp(smtp, from_email, from_name, to_email,
                                    template["subject"], template["text_body"],
                                    html_body=template["html_body"],
-                                   attachment_paths=attachment_paths)
+                                   attachment_paths=attachment_paths,
+                                   list_unsubscribe_url=list_unsubscribe_url)
         except MissingAttachmentError as e:
             print(f"[github-mailer] school {school_id}: skipping - {e}")
             did_smtp = True
