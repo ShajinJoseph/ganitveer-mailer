@@ -1,0 +1,23 @@
+Dear Principal,
+
+I’m following up on our invitation to {school_name}. GanitVeer Allies recognises qualifying schools with a framed award, a public listing and cash rewards of ₹5,000 to ₹35,000, starting at 100 verified Championship registrations in a season.
+
+GanitVeer Season 2 offers ₹1,00,000 in merit-based cash prizes for children. Every participant receives a private report covering six maths skills, a digital certificate and a puzzle gift delivered home. I’ve attached a sample analytical report for your review.
+
+If this would be useful to your families, please share the parent brochure with either your school’s link or GV-Code. Parents register and pay directly.
+
+Championship registration
+{register_url}
+School GV-Code  {ally_code}
+
+School award details
+https://www.ganitveer.com/allies
+
+Warm regards,
+Shajin Joseph
+Co-founder, GanitVeer
+IgniVeer Ventures LLP, Bengaluru
+contact@ganitveer.com
+
+Unsubscribe from school emails
+{unsubscribe_url}
