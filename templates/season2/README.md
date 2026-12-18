@@ -67,3 +67,36 @@ python github_mailer.py --validate
 sample school name containing `&` and an apostrophe. `--validate` checks
 template loading, placeholder coverage, HTML escaping, no unresolved
 placeholder tokens, required attachments, and the absence of Season 1 copy.
+
+## Test send (manual)
+
+`--send-test` sends **one real production-identical email** to a recipient you
+choose: it calls the real Ally-code admin endpoint and real SMTP with the same
+Season 2 template and attachments as the daily mailer, but never touches
+`pending-schools`, `mark-sent`, or `mark-failed` (so no school queue entry is
+affected). The default school name is
+`GanitVeer Internal Test — do not contact`.
+
+Trigger it from GitHub (manual only, no schedule/push trigger):
+
+1. **Actions tab UI:** open the repo's **Actions** tab → **GanitVeer Mailer
+   Test Send (manual)** → **Run workflow**, enter `to_email` (and optionally
+   `school_name` / `city`), then run it.
+2. **CLI:**
+
+   ```bash
+   gh workflow run gv-mailer-test-send.yml -f to_email=you@example.com
+   # optional overrides:
+   gh workflow run gv-mailer-test-send.yml -f to_email=you@example.com \
+     -f school_name="GanitVeer Internal Test — do not contact" -f city=Bengaluru
+   ```
+
+Required repo Actions secrets: `GV_ADMIN_URL`, `GV_CRON_SECRET` (for real Ally
+code issuance), plus `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
+`FROM_EMAIL`, and `FROM_NAME` (same SMTP secrets as the daily workflow). Run
+the same mode locally with:
+
+```bash
+python github_mailer.py --send-test --to you@example.com \
+  [--school-name NAME] [--city CITY]
+```
