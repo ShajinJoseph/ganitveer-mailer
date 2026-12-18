@@ -1,0 +1,71 @@
+name: GanitVeer Mailer Test Send (manual)
+
+# MANUAL ONLY — sends one real, production-identical Season 2 email to a test
+# recipient. It calls the real Ally-code admin endpoint and real SMTP, but is
+# fully isolated from the school queue: it never calls pending-schools,
+# mark-sent, or mark-failed. Never add a push/schedule trigger.
+
+on:
+  workflow_dispatch:
+    inputs:
+      to_email:
+        description: "Recipient email address for the test send"
+        required: true
+        type: string
+      school_name:
+        description: "School name embedded in the email and Ally-code request"
+        required: false
+        type: string
+        default: "GanitVeer Internal Test — do not contact"
+      city:
+        description: "City used for Ally-code issuance"
+        required: false
+        type: string
+        default: "Bengaluru"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gv-mailer-test-send
+  cancel-in-progress: false
+
+jobs:
+  send-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Validate Season 2 templates and attachments
+        run: python github_mailer.py --validate
+        env:
+          PARENT_BROCHURE_FORMAT: jpg
+
+      - name: Send test email
+        env:
+          GV_ADMIN_URL: ${{ secrets.GV_ADMIN_URL }}
+          GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
+          FROM_NAME: ${{ secrets.FROM_NAME }}
+          PARENT_BROCHURE_FORMAT: jpg
+          TO_EMAIL: ${{ inputs.to_email }}
+          SCHOOL_NAME: ${{ inputs.school_name }}
+          CITY: ${{ inputs.city }}
+        run: |
+          python github_mailer.py --send-test \
+            --to "$TO_EMAIL" \
+            --school-name "$SCHOOL_NAME" \
+            --city "$CITY"

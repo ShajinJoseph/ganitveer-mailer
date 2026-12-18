@@ -26,9 +26,14 @@ Env vars:
   PARENT_BROCHURE_FORMAT (optional: "jpg" default, or "pdf" alternative)
   (SMTP_PORT is no longer used: the connection is SSL, hardcoded to port 465.)
 
-CLI modes (no network or SMTP calls):
+Offline CLI modes (no network or SMTP calls):
   python github_mailer.py --preview
   python github_mailer.py --validate
+
+Manual end-to-end test send (real Ally-code issuance + real SMTP, isolated from
+the school queue; reads SMTP_* / FROM_* directly from env):
+  python github_mailer.py --send-test --to you@example.com \
+      [--school-name NAME] [--city CITY]
 """
 
 import argparse
@@ -105,6 +110,10 @@ _SUBJECT_PREFIX_RE = re.compile(r"^\s*subject\s*:", re.IGNORECASE)
 SAMPLE_SCHOOL_NAME = "St. Mary's & St. Joseph's School"
 SAMPLE_ALLY_CODE = "GV/S2+DEMO"
 SAMPLE_UNSUBSCRIBE_EMAIL = "principal+preview@example.org"
+
+TEST_SEND_DEFAULT_SCHOOL_NAME = "GanitVeer Internal Test — do not contact"
+TEST_SEND_DEFAULT_CITY = "Bengaluru"
+TEST_SEND_PREFIX = "[github-mailer] TEST SEND —"
 
 
 class TemplateError(Exception):
@@ -525,6 +534,89 @@ def validate_templates() -> int:
 
 
 # ===========================================================================
+# Manual end-to-end test send
+# ===========================================================================
+
+def run_test_send(to_email: str, school_name: str, city: str) -> int:
+    """Send one real production-identical email to a single test recipient.
+
+    Uses the real ``_issue_ally_code`` admin call and the real ``send_smtp``
+    MIME builder, but resolves SMTP creds directly from env (there is no sender
+    domain in test mode) and keeps the recipient completely away from the
+    school queue and send/fail bookkeeping.
+    """
+    to_email = (to_email or "").strip()
+    if not to_email or "@" not in to_email:
+        print(f"{TEST_SEND_PREFIX} invalid or missing recipient email",
+              file=sys.stderr)
+        return 2
+    school_name = (school_name or "").strip() or TEST_SEND_DEFAULT_SCHOOL_NAME
+    city = (city or "").strip() or TEST_SEND_DEFAULT_CITY
+
+    # TEST SEND ISOLATION: this path never calls /cron/pending-schools,
+    # /cron/active-domain, /cron/domain-by-name, /cron/mark-sent, or
+    # /cron/mark-failed. It neither reads nor mutates the real school queue.
+    smtp = {
+        "host": _require_env("SMTP_HOST"),
+        "username": _require_env("SMTP_USERNAME"),
+        "password": _require_env("SMTP_PASSWORD"),
+    }
+    from_email = _require_env("FROM_EMAIL")
+    from_name = (_env("FROM_NAME", "GanitVeer Team") or "GanitVeer Team")
+
+    try:
+        attachment_paths = _resolve_attachment_paths(first_outreach_attachments())
+    except (TemplateError, MissingAttachmentError) as e:
+        print(f"{TEST_SEND_PREFIX} failed: {e}", file=sys.stderr)
+        return 1
+
+    # Real Ally-code issuance (same admin endpoint, auth, and cold_email channel
+    # as production). The unmistakable default school name marks this test.
+    ally_code = _issue_ally_code(school_name, city)
+    if not ally_code:
+        print(f"{TEST_SEND_PREFIX} failed: no Ally code issued for "
+              f"{school_name!r}", file=sys.stderr)
+        return 1
+    register_url = _build_register_url(ally_code)
+    unsubscribe_url = _build_unsubscribe_url(to_email)
+
+    try:
+        template = render_first_outreach(
+            school_name=school_name,
+            register_url=register_url,
+            ally_code=ally_code,
+            unsubscribe_url=unsubscribe_url,
+        )
+    except TemplateError as e:
+        print(f"{TEST_SEND_PREFIX} failed: template render failed: {e}",
+              file=sys.stderr)
+        return 1
+
+    try:
+        message_id = send_smtp(
+            smtp,
+            from_email,
+            from_name,
+            to_email,
+            template["subject"],
+            template["text_body"],
+            html_body=template["html_body"],
+            attachment_paths=attachment_paths,
+        )
+    except Exception as e:
+        print(f"{TEST_SEND_PREFIX} failed to send to {to_email}: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+
+    print(f"{TEST_SEND_PREFIX} recipient: {to_email}")
+    print(f"{TEST_SEND_PREFIX} school name: {school_name}")
+    print(f"{TEST_SEND_PREFIX} Ally code: {ally_code}")
+    print(f"{TEST_SEND_PREFIX} register URL: {register_url}")
+    print(f"{TEST_SEND_PREFIX} Message-ID: {message_id}")
+    return 0
+
+
+# ===========================================================================
 # Main mailer
 # ===========================================================================
 
@@ -763,6 +855,26 @@ def main() -> int:
         action="store_true",
         help="Validate templates, escaping, placeholders and required attachments; no network/SMTP",
     )
+    parser.add_argument(
+        "--send-test",
+        action="store_true",
+        help="Send one real test email via real Ally-code issuance and SMTP (isolated from the school queue)",
+    )
+    parser.add_argument(
+        "--to",
+        metavar="EMAIL",
+        help="Recipient email for --send-test",
+    )
+    parser.add_argument(
+        "--school-name",
+        default=TEST_SEND_DEFAULT_SCHOOL_NAME,
+        help=f"School name used for --send-test (default: {TEST_SEND_DEFAULT_SCHOOL_NAME!r})",
+    )
+    parser.add_argument(
+        "--city",
+        default=TEST_SEND_DEFAULT_CITY,
+        help=f"City used for --send-test Ally-code issuance (default: {TEST_SEND_DEFAULT_CITY!r})",
+    )
     args = parser.parse_args()
 
     if args.validate:
@@ -773,6 +885,12 @@ def main() -> int:
         return preview_templates()
     if args.validate:
         return 0
+    if args.send_test:
+        if not args.to:
+            print("[github-mailer] FATAL: --send-test requires --to <email>",
+                  file=sys.stderr)
+            return 2
+        return run_test_send(args.to, args.school_name, args.city)
 
     api_url = _require_env("RAILWAY_API_URL").rstrip("/")
     cron_secret = _require_env("CRON_SECRET")
