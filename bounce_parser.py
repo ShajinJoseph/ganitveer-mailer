@@ -8,13 +8,21 @@ Railway mailer DB via POST /api/gv-mailer/cron/mark-bounced so the mailer never
 retries a dead address.
 
 Flow per account:
-  1. POST https://accounts.zoho.in/oauth/v2/token   -> access_token (refresh grant)
-  2. GET  https://mail.zoho.in/api/accounts         -> accountId (first result)
-  3. GET  .../messages/search?searchKey=<key>       -> candidate messages
-     (five Zoho-syntax keys, each widened with inclspamtrash:true so a bounce
-      that was filed to the Spam/Trash folders is still picked up)
-  4. GET  .../messages/{id}/content                 -> raw MIME / bounce body
-  5. regex the body for the failed recipient address
+  1. Read the mailbox's persisted high-water mark from
+     GET {RAILWAY_API_URL}/api/gv-mailer/cron/mailbox-sweeps and compute
+     since = max(last_swept_at - 1 day overlap, now - BOUNCE_LOOKBACK_DAYS).
+  2. POST https://accounts.zoho.in/oauth/v2/token   -> access_token (refresh grant)
+  3. GET  https://mail.zoho.in/api/accounts         -> accountId (first result)
+  4. GET  .../messages/search?searchKey=<key>&receivedTime=<epoch ms>
+     -> candidate messages newer than `since` (five Zoho-syntax keys, each
+        widened with inclspamtrash:true so a bounce filed to Spam/Trash is
+        still picked up; results are also filtered client-side on each
+        message's own received timestamp)
+  5. GET  .../messages/{id}/content                 -> raw MIME / bounce body
+     (only for candidates newer than `since`)
+  6. regex the body for the failed recipient address
+  7. After a mailbox scan completes without error, advance its cursor with
+     POST {RAILWAY_API_URL}/api/gv-mailer/cron/mailbox-sweeps.
 
 The DB side is the same Railway app github_mailer.py talks to, reached the same
 way, with the same base path and header:
@@ -27,6 +35,10 @@ A 404 whose body does not say "not found" is treated as "not deployed", logged
 once per address, and the run continues. Nothing in here raises: one bad
 account, one bad message or one bad address must never abort the sweep.
 
+Zoho OAuth/search/content plumbing lives in zoho_mail.py so the reply-detection
+sweeper can share it; this file keeps the bounce-specific search keys and
+address extraction.
+
 This repo is public, so Actions logs are public. Addresses are masked
 (pr****@school.edu.in) in everything printed, exactly as github_mailer.py does.
 
@@ -37,6 +49,7 @@ Env vars:
       -> ganitveer@ganitveerreach.in
   ZOHO_CLIENT_ID_KITS      / ZOHO_CLIENT_SECRET_KITS      / ZOHO_REFRESH_TOKEN_KITS
       -> ganitveer@getsomekits.com
+  BOUNCE_LOOKBACK_DAYS (default 7) - safety-net lookback floor
   RAILWAY_API_URL, CRON_SECRET
 
 Exits 1 only when every account fails to authenticate.
@@ -45,24 +58,21 @@ Exits 1 only when every account fails to authenticate.
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 
 import requests
 
-HTTP_TIMEOUT = 30
+import zoho_mail
+from zoho_mail import (
+    HTTP_TIMEOUT,
+    MAX_SEARCH_PAGES,
+    SEARCH_LIMIT,
+    ZOHO_API_BASES,
+    ZOHO_TOKEN_URL,
+)
 
-# -- Zoho endpoints ----------------------------------------------------------
-
-ZOHO_TOKEN_URL = "https://accounts.zoho.in/oauth/v2/token"
-
-# GitHub Actions runners are US-based (AWS) and Zoho routes by source IP, so a
-# fixed India-DC base can 404 there while a .in host answers 200 from India.
-# Try each in order until one answers 200.
-ZOHO_API_BASES = [
-    "https://mail.zoho.in",
-    "https://mail.zoho.com",
-    "https://www.mail.zoho.in",
-    "https://www.mail.zoho.com",
-]
+DEFAULT_LOOKBACK_DAYS = 7
+CURSOR_OVERLAP = timedelta(days=1)
 
 # The mailer boxes, in the order the credentials appear in the brief.
 ACCOUNTS = [
@@ -150,8 +160,6 @@ SEARCH_KEYS = [
 # syntax parameter inclspamtrash:true, which is chained onto the key with "::"
 # (AND) and lives inside the searchKey value.
 INCLUDE_SPAM_TRASH = "::inclspamtrash:true"
-SEARCH_LIMIT = 200      # Zoho caps limit at 200
-MAX_SEARCH_PAGES = 5    # bounded pagination; stops early on a short/duplicate page
 
 # Our own sender / return-path domains. Anything on these is never a real
 # failure, so it is dropped before anything is reported to the DB.
@@ -235,10 +243,6 @@ def _mask_email(email: str) -> str:
     return f"{masked_local}@{domain}"
 
 
-def _auth_headers(token: str) -> dict:
-    return {"Authorization": f"Zoho-oauthtoken {token}", "Accept": "application/json"}
-
-
 def _load_db_config() -> None:
     """
     Same Railway mailer API and cron secret github_mailer.py uses:
@@ -258,196 +262,80 @@ def _load_db_config() -> None:
         print("WARNING: neither CRON_SECRET nor GV_CRON_SECRET is set - addresses will NOT be marked in the DB")
 
 
+def _load_lookback_days() -> int:
+    raw = _env("BOUNCE_LOOKBACK_DAYS")
+    if not raw:
+        return DEFAULT_LOOKBACK_DAYS
+    try:
+        days = int(raw)
+    except ValueError:
+        print(f"WARNING: invalid BOUNCE_LOOKBACK_DAYS={raw!r} - using {DEFAULT_LOOKBACK_DAYS}")
+        return DEFAULT_LOOKBACK_DAYS
+    if days <= 0:
+        print(f"WARNING: BOUNCE_LOOKBACK_DAYS must be positive (got {days}) - using {DEFAULT_LOOKBACK_DAYS}")
+        return DEFAULT_LOOKBACK_DAYS
+    return days
+
+
+def _format_cursor_time(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def compute_sweep_since(last_swept_at, now=None, lookback_days=None):
+    """Earliest received time this sweep should search for one mailbox.
+
+    since = max(last_swept_at - 1 day overlap, now - lookback_days).
+    The overlap guards against clock skew / late-arriving bounces; the lookback
+    floor is a safety net. A mailbox with no cursor (or an unparseable one)
+    falls back to the plain lookback window.
+    """
+    now_dt = zoho_mail.parse_timestamp(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    if lookback_days is None:
+        lookback_days = _load_lookback_days()
+    floor = now_dt - timedelta(days=lookback_days)
+    cursor_dt = zoho_mail.parse_timestamp(last_swept_at) if last_swept_at else None
+    if cursor_dt is None:
+        return floor
+    return max(cursor_dt - CURSOR_OVERLAP, floor)
+
+
 # ===========================================================================
-# Zoho Mail: auth, listing, content
+# Zoho Mail plumbing (delegating to shared zoho_mail.py)
 # ===========================================================================
 
 def _refresh_access_token(account: dict):
-    """Exchange the stored refresh token for an access token. None on any failure."""
-    names = (account["client_id"], account["client_secret"], account["refresh_token"])
-    values = [_env(n) for n in names]
-    missing = [n for n, v in zip(names, values) if not v]
-    if missing:
-        print(f"  ERROR: missing env var(s): {', '.join(missing)}")
-        return None
-
-    try:
-        resp = requests.post(
-            ZOHO_TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "client_id": values[0],
-                "client_secret": values[1],
-                "refresh_token": values[2],
-            },
-            timeout=HTTP_TIMEOUT,
-        )
-    except Exception as e:
-        print(f"  ERROR: token request failed: {e}")
-        return None
-
-    if resp.status_code != 200:
-        print(f"  ERROR: token endpoint HTTP {resp.status_code}: {resp.text[:500]}")
-        return None
-
-    try:
-        body = resp.json()
-    except Exception:
-        print("  ERROR: token response was not JSON")
-        return None
-
-    token = body.get("access_token")
-    if not token:
-        print(f"  ERROR: no access_token in response (error={body.get('error', 'unknown')})")
-        return None
-    print(f"  Token refreshed OK (scope: {body.get('scope', 'unknown')})")
-    return token
+    return zoho_mail.refresh_access_token(account)
 
 
 def _get_account_id(token: str):
-    """Try each Zoho Mail API base until one works. Returns (account_id, working_base) or (None, None)."""
-    for base in ZOHO_API_BASES:
-        try:
-            resp = requests.get(
-                f"{base}/api/accounts",
-                headers=_auth_headers(token),
-                timeout=HTTP_TIMEOUT,
-            )
-            if resp.status_code == 200:
-                try:
-                    accounts = resp.json().get("data") or []
-                except Exception:
-                    continue
-                if not accounts:
-                    continue
-                account_id = accounts[0].get("accountId") or accounts[0].get("account_id")
-                if account_id:
-                    print(f"  Account resolved via {base} (accountId: {account_id})")
-                    return account_id, base
-            else:
-                print(f"  {base}/api/accounts → HTTP {resp.status_code}")
-        except Exception as e:
-            print(f"  {base}/api/accounts → error: {e}")
-    print("  ERROR: all Zoho Mail API bases failed")
-    return None, None
+    return zoho_mail.get_account_id(token)
 
 
-def _search_messages(token: str, account_id: str, base: str, search_key: str):
-    """
-    Messages matching one searchKey, de-duplicated, best effort.
-
-    A failing search key is logged and returns whatever was collected so far:
-    the other keys still run, and a mailbox with no mailer-daemon hits is not an
-    error worth aborting on.
-    """
-    results = []
-    seen = set()
-    start = 0
-
-    for _ in range(MAX_SEARCH_PAGES):
-        try:
-            resp = requests.get(
-                f"{base}/api/accounts/{account_id}/messages/search",
-                headers=_auth_headers(token),
-                params={"searchKey": search_key + INCLUDE_SPAM_TRASH,
-                        "limit": SEARCH_LIMIT, "start": start},
-                timeout=HTTP_TIMEOUT,
-            )
-        except Exception as e:
-            print(f"    WARNING: search '{search_key}' failed: {e}")
-            break
-
-        if resp.status_code != 200:
-            print(f"    WARNING: search '{search_key}' HTTP {resp.status_code}: {resp.text[:160]}")
-            break
-
-        try:
-            data = resp.json().get("data") or []
-        except Exception:
-            print(f"    WARNING: search '{search_key}' returned non-JSON")
-            break
-
-        if not isinstance(data, list):
-            print(f"    WARNING: search '{search_key}' data was not a list")
-            break
-
-        fresh = 0
-        for message in data:
-            if not isinstance(message, dict):
-                continue
-            message_id = str(message.get("messageId") or message.get("message_id") or "")
-            if message_id and message_id not in seen:
-                seen.add(message_id)
-                results.append(message)
-                fresh += 1
-
-        # Stop on a short page, or when the server ignored `start` and repeated
-        # the same page - either way there is nothing new to fetch.
-        if len(data) < SEARCH_LIMIT or fresh == 0:
-            break
-        start += len(data)
-
-    return results
+def _search_messages(token: str, account_id: str, base: str, search_key: str,
+                     received_since=None):
+    full_key = (
+        search_key if INCLUDE_SPAM_TRASH in search_key
+        else search_key + INCLUDE_SPAM_TRASH
+    )
+    return zoho_mail.search_messages(
+        token,
+        account_id,
+        base,
+        full_key,
+        received_since=received_since,
+        limit=SEARCH_LIMIT,
+        max_pages=MAX_SEARCH_PAGES,
+        raise_on_error=True,
+    )
 
 
-def _dig_content(node, depth: int = 0) -> str:
-    """Pull the first non-empty body string out of a Zoho JSON envelope."""
-    if depth > 6:
-        return ""
-    if isinstance(node, str):
-        return node
-    if isinstance(node, dict):
-        for key in ("content", "originalMessage", "originalmessage", "body", "message"):
-            value = node.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
-        for key in ("data", "messages", "message"):
-            if key in node:
-                text = _dig_content(node[key], depth + 1)
-                if text:
-                    return text
-    if isinstance(node, list):
-        for item in node:
-            text = _dig_content(item, depth + 1)
-            if text:
-                return text
-    return ""
-
-
-def _response_text(resp) -> str:
-    """Raw bounce body from a content response, whether JSON-wrapped or plain."""
-    if "json" in (resp.headers.get("Content-Type") or "").lower():
-        try:
-            return _dig_content(resp.json()) or ""
-        except Exception:
-            return resp.text or ""
-    return resp.text or ""
-
-
-def _get_message_content(token: str, account_id: str, message_id: str, folder_id, base: str) -> str:
-    """
-    Bounce body for one message, trying the plausible Zoho shapes in turn:
-    folder-scoped content, the documented content path, then raw MIME. The
-    first non-empty body wins; an unavailable shape is not an error.
-    """
-    urls = []
-    if folder_id:
-        urls.append(f"{base}/api/accounts/{account_id}/folders/{folder_id}/messages/{message_id}/content")
-    urls.append(f"{base}/api/accounts/{account_id}/messages/{message_id}/content")
-    urls.append(f"{base}/api/accounts/{account_id}/messages/{message_id}/originalmessage")
-
-    for url in urls:
-        try:
-            resp = requests.get(url, headers=_auth_headers(token), timeout=HTTP_TIMEOUT)
-        except Exception as e:
-            print(f"    WARNING: content fetch failed for {message_id}: {e}")
-            continue
-        if resp.status_code != 200:
-            continue
-        text = _response_text(resp)
-        if text and text.strip():
-            return text
-    return ""
+def _get_message_content(token: str, account_id: str, message_id: str,
+                         folder_id, base: str) -> str:
+    return zoho_mail.get_message_content(
+        token, account_id, message_id, folder_id, base
+    )
 
 
 # ===========================================================================
@@ -490,7 +378,7 @@ def extract_failed_addresses(content: str):
 
 
 # ===========================================================================
-# DB: mark one address bounced
+# DB: mark one address bounced + per-mailbox sweep cursors
 # ===========================================================================
 
 def _mark_bounced(email: str) -> str:
@@ -523,32 +411,131 @@ def _mark_bounced(email: str) -> str:
     return "marked"
 
 
+def _load_sweep_cursors() -> dict:
+    """GET all per-mailbox cursors: {lowercased mailbox: last_swept_at}.
+
+    Best effort: an old backend without the endpoint (404), a transport error,
+    or a malformed response all degrade to an empty map (first-run lookback)."""
+    if not _BASE_URL or not _CRON_SECRET:
+        return {}
+    try:
+        resp = requests.get(
+            f"{_BASE_URL}/cron/mailbox-sweeps",
+            headers={"X-Cron-Secret": _CRON_SECRET},
+            timeout=HTTP_TIMEOUT,
+        )
+    except Exception as e:
+        print(f"WARNING: could not load mailbox sweep cursors: {e}")
+        return {}
+    if resp.status_code == 404:
+        print("WARNING: mailbox-sweeps endpoint not deployed - using BOUNCE_LOOKBACK_DAYS window")
+        return {}
+    if resp.status_code >= 400:
+        print(f"WARNING: mailbox-sweeps HTTP {resp.status_code} - using BOUNCE_LOOKBACK_DAYS window")
+        return {}
+    try:
+        body = resp.json()
+    except Exception:
+        print("WARNING: mailbox-sweeps returned non-JSON - using BOUNCE_LOOKBACK_DAYS window")
+        return {}
+
+    if isinstance(body, list):
+        rows = body
+    elif isinstance(body, dict):
+        rows = body.get("sweeps") or body.get("mailboxes") or []
+    else:
+        rows = []
+    if not isinstance(rows, list):
+        return {}
+    cursors = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mailbox = str(row.get("mailbox") or "").strip().lower()
+        last_swept_at = row.get("last_swept_at")
+        if mailbox and last_swept_at:
+            cursors[mailbox] = str(last_swept_at)
+    return cursors
+
+
+def _save_sweep_cursor(mailbox: str, last_swept_at: str,
+                       last_message_id=None) -> bool:
+    """POST one mailbox's advanced cursor. Best effort; False on any failure."""
+    if not _BASE_URL or not _CRON_SECRET:
+        return False
+    payload = {"mailbox": mailbox, "last_swept_at": last_swept_at}
+    if last_message_id:
+        payload["last_message_id"] = str(last_message_id)
+    try:
+        resp = requests.post(
+            f"{_BASE_URL}/cron/mailbox-sweeps",
+            headers={"X-Cron-Secret": _CRON_SECRET, "Content-Type": "application/json"},
+            json=payload,
+            timeout=HTTP_TIMEOUT,
+        )
+    except Exception as e:
+        print(f"    WARNING: could not save sweep cursor for {mailbox}: {e}")
+        return False
+    if resp.status_code == 404:
+        print("    mailbox-sweeps endpoint not deployed, cursor not saved")
+        return False
+    if resp.status_code >= 400:
+        print(f"    WARNING: mailbox-sweeps HTTP {resp.status_code} for {mailbox}: {resp.text[:160]}")
+        return False
+    return True
+
+
+def _latest_message_id(candidates: dict):
+    """Message id with the newest parseable received timestamp, if any."""
+    best_id = None
+    best_dt = None
+    for message_id, message in candidates.items():
+        dt = zoho_mail.message_received_at(message)
+        if best_id is None or (dt is not None and (best_dt is None or dt > best_dt)):
+            best_id = message_id
+            if dt is not None:
+                best_dt = dt
+    return best_id
+
+
 # ===========================================================================
 # Main
 # ===========================================================================
 
 def main() -> int:
     _load_db_config()
+    lookback_days = _load_lookback_days()
+    cursors = _load_sweep_cursors()
 
     print(f"GanitVeer bounce parser - sweeping {len(ACCOUNTS)} Zoho mailboxes")
     print(f"DB target: {_BASE_URL or '(unset)'}/cron/mark-bounced")
+    print(f"Lookback safety net: {lookback_days} day(s); known cursors: {len(cursors)}")
 
     per_account = []
     errors = []
     all_addresses = set()
     auth_failures = 0
+    pending_cursor_updates = []
 
     for account in ACCOUNTS:
         label = account["label"]
+        mailbox = account["mailbox"]
+        sweep_started_at = datetime.now(timezone.utc)
+        previous_cursor = cursors.get(mailbox.strip().lower())
+        since = compute_sweep_since(previous_cursor, sweep_started_at, lookback_days)
         stats = {
             "label": label,
-            "mailbox": account["mailbox"],
+            "mailbox": mailbox,
+            "since": _format_cursor_time(since),
             "messages": 0,
+            "skipped_old": 0,
             "bounce_messages": 0,
             "addresses": set(),
             "note": "",
         }
-        print(f"\n=== {label} ({account['mailbox']}) ===")
+        print(f"\n=== {label} ({mailbox}) ===")
+        print(f"  window since {stats['since']} "
+              f"({'cursor ' + str(previous_cursor) if previous_cursor else 'first run / lookback'})")
 
         token = _refresh_access_token(account)
         if not token:
@@ -566,16 +553,36 @@ def main() -> int:
             per_account.append(stats)
             continue
 
+        mailbox_ok = True
         try:
             candidates = {}
             for key in SEARCH_KEYS:
-                for message in _search_messages(token, account_id, base, key):
+                try:
+                    found = _search_messages(
+                        token, account_id, base, key,
+                        received_since=since,
+                    )
+                except Exception as e:
+                    # One failing search key must not lose the others, but the
+                    # scan is incomplete so the cursor must not advance.
+                    mailbox_ok = False
+                    errors.append(f"{label}: search '{key}': {e}")
+                    print(f"  WARNING: search '{key}' failed: {e}")
+                    continue
+                for message in found:
+                    # Belt-and-braces: never trust the server-side date filter alone.
+                    if not zoho_mail.message_within_window(message, since):
+                        stats["skipped_old"] += 1
+                        continue
                     message_id = str(message.get("messageId") or message.get("message_id") or "")
                     if message_id and message_id not in candidates:
                         candidates[message_id] = message
             stats["messages"] = len(candidates)
 
             for message_id, message in candidates.items():
+                if not zoho_mail.message_within_window(message, since):
+                    stats["skipped_old"] += 1
+                    continue
                 try:
                     content = _get_message_content(
                         token, account_id, message_id, message.get("folderId"), base
@@ -585,17 +592,29 @@ def main() -> int:
                         stats["bounce_messages"] += 1
                         stats["addresses"] |= addresses
                 except Exception as e:
+                    mailbox_ok = False
                     errors.append(f"{label}: message {message_id}: {e}")
-            print(f"  {stats['messages']} message(s) searched, "
+            print(f"  {stats['messages']} candidate message(s) searched, "
+                  f"{stats['skipped_old']} old skipped, "
                   f"{stats['bounce_messages']} bounce(s), "
                   f"{len(stats['addresses'])} failed address(es)")
         except Exception as e:
+            mailbox_ok = False
             stats["note"] = "scan failed"
             errors.append(f"{label}: scan failed: {e}")
             print(f"  ERROR: scan failed: {e}")
 
         all_addresses |= stats["addresses"]
         per_account.append(stats)
+
+        # Only advance the cursor for a mailbox whose scan completed cleanly; a
+        # mailbox that errored is retried from the same cursor next run.
+        if mailbox_ok:
+            pending_cursor_updates.append(
+                (mailbox, sweep_started_at, _latest_message_id(candidates))
+            )
+        else:
+            print("  cursor NOT advanced - this mailbox will be retried from the same window")
 
     # -- report every unique failed address to the DB ------------------------
     marked = not_in_db = skipped = failed_marks = 0
@@ -612,6 +631,14 @@ def main() -> int:
             else:
                 failed_marks += 1
 
+    # -- advance high-water marks for successfully scanned mailboxes ---------
+    cursors_advanced = 0
+    for mailbox, swept_at, last_message_id in pending_cursor_updates:
+        if _save_sweep_cursor(
+            mailbox, _format_cursor_time(swept_at), last_message_id
+        ):
+            cursors_advanced += 1
+
     # -- summary -------------------------------------------------------------
     print("\n" + "=" * 60)
     print("SUMMARY")
@@ -619,12 +646,15 @@ def main() -> int:
     for stats in per_account:
         note = f"  [{stats['note']}]" if stats["note"] else ""
         print(f"{stats['label']:<9} {stats['mailbox']:<32} "
+              f"since={stats['since']} "
               f"messages={stats['messages']:<4} bounces={stats['bounce_messages']:<4} "
               f"addresses={len(stats['addresses'])}{note}")
 
     print(f"\nTotal unique failed addresses: {len(all_addresses)}")
     print(f"Marked bounced in DB: {marked} | not in DB: {not_in_db} | "
           f"skipped (endpoint not deployed): {skipped} | failed to mark: {failed_marks}")
+    print(f"Mailbox cursors advanced: {cursors_advanced}/{len(pending_cursor_updates)} "
+          f"(of {len(ACCOUNTS)} mailbox(es))")
 
     if errors:
         print("\nErrors encountered:")

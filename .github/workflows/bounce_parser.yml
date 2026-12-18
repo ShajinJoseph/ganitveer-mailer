@@ -68,4 +68,6 @@ jobs:
           # whichever of the two Shajin has populated.
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
           GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
+          # Safety-net lookback floor for each mailbox sweep (default 7 if unset).
+          BOUNCE_LOOKBACK_DAYS: ${{ vars.BOUNCE_LOOKBACK_DAYS || '7' }}
         run: python bounce_parser.py
