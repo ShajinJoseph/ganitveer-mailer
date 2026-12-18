@@ -165,6 +165,9 @@ def _send_followup_batch(base, headers, batch, domain, did_smtp):
             continue
         register_url = gm._build_register_url(ally_code)
         unsubscribe_url = gm._build_unsubscribe_url(to_email)
+        list_unsubscribe_url = gm._build_unsubscribe_url(
+            to_email, gm.UNSUBSCRIBE_POST_BASE_URL
+        )
 
         try:
             template = render_followup(
@@ -197,6 +200,7 @@ def _send_followup_batch(base, headers, batch, domain, did_smtp):
                 attachment_paths=attachment_paths,
                 in_reply_to=original_message_id or None,
                 references=original_message_id or None,
+                list_unsubscribe_url=list_unsubscribe_url,
             )
         except Exception as e:
             err = f"{type(e).__name__}: {e}"

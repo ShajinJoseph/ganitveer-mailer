@@ -136,6 +136,16 @@ class RenderAndHeaderTests(unittest.TestCase):
         self.assertEqual(parsed["References"], "<original-msg@example.test>")
         self.assertEqual(parsed["To"], "principal@school.example.test")
         self.assertEqual(parsed["Subject"], "Re: GanitVeer Season 2")
+        self.assertEqual(
+            parsed["List-Unsubscribe"],
+            "<mailto:contact@ganitveer.com>, "
+            "<https://gap-finder-ganitveer-production.up.railway.app"
+            "/api/gv-mailer/unsubscribe?email="
+            "principal%40school.example.test>",
+        )
+        self.assertEqual(
+            parsed["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click"
+        )
         first_part = parsed.get_payload()[0]
         body = first_part.get_payload(decode=True).decode("utf-8")
         self.assertEqual(body, "follow-up body")
@@ -372,6 +382,57 @@ class FollowupRunTests(unittest.TestCase):
                 "domain_id": 7,
             }],
         )
+
+    def test_followup_batch_carries_rfc8058_list_unsubscribe_headers(self):
+        captured = {}
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=None):
+                captured["connect"] = (host, port, timeout)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def login(self, username, password):
+                captured["login"] = (username, password)
+
+            def sendmail(self, from_email, to_addrs, raw):
+                captured["sendmail"] = (from_email, to_addrs, raw)
+
+        with mock.patch.object(
+            github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
+        ), mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            followup_mailer, "_mark_followup_sent"
+        ), mock.patch.object(
+            github_mailer.smtplib, "SMTP_SSL", _FakeSMTP
+        ):
+            sent, failed, did_smtp = followup_mailer._send_followup_batch(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                [PENDING_SCHOOL], ACTIVE_DOMAIN, False,
+            )
+
+        self.assertEqual((sent, failed, did_smtp), (1, 0, True))
+        parsed = email.message_from_string(captured["sendmail"][2])
+        expected_url = (
+            "https://gap-finder-ganitveer-production.up.railway.app"
+            "/api/gv-mailer/unsubscribe?email="
+            "principal%40school.example.test"
+        )
+        self.assertEqual(
+            parsed["List-Unsubscribe"],
+            f"<mailto:contact@ganitveer.com>, <{expected_url}>",
+        )
+        self.assertEqual(
+            parsed["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click"
+        )
+        self.assertEqual(parsed["In-Reply-To"], "<original-msg@example.test>")
+        self.assertEqual(parsed["References"], "<original-msg@example.test>")
 
     def test_all_domains_capped_fetches_no_followups(self):
         result = self._run_main([], active_domain=None)

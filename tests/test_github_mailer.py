@@ -1,6 +1,7 @@
 """Unit tests for github_mailer.py's manual --send-test mode."""
 
 import contextlib
+import email
 import io
 import os
 import sys
@@ -207,6 +208,11 @@ class SendTestModeTests(unittest.TestCase):
         self.assertEqual(send_args[4], expected["subject"])
         self.assertEqual(send_args[5], expected["text_body"])
         self.assertEqual(send_kwargs["html_body"], expected["html_body"])
+        self.assertEqual(
+            send_kwargs["list_unsubscribe_url"],
+            "https://gap-finder-ganitveer-production.up.railway.app"
+            "/api/gv-mailer/unsubscribe?email=founder%40example.com",
+        )
         attachment_names = [p.name for p in send_kwargs["attachment_paths"]]
         self.assertEqual(
             attachment_names,
@@ -358,6 +364,71 @@ class MessageIdPersistenceTests(unittest.TestCase):
         self.assertEqual(
             mark_sent.call_args.kwargs["message_id"],
             "<captured-id@example.test>",
+        )
+
+
+class ListUnsubscribeHeaderTests(unittest.TestCase):
+    def test_first_touch_send_carries_rfc8058_list_unsubscribe_headers(self):
+        school = {
+            "id": 5,
+            "email": "school@example.test",
+            "school_name": "Example School",
+            "city": "Bengaluru",
+        }
+        template = {
+            "subject": "GanitVeer for Example School",
+            "text_body": "plain body",
+            "html_body": "<p>html body</p>",
+            "template_id": "s2_first_text_html",
+        }
+        captured = {}
+
+        class _FakeSMTP:
+            def __init__(self, host, port, timeout=None):
+                captured["connect"] = (host, port, timeout)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def login(self, username, password):
+                captured["login"] = (username, password)
+
+            def sendmail(self, from_email, to_addrs, raw):
+                captured["sendmail"] = (from_email, to_addrs, raw)
+
+        with mock.patch.object(
+            github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
+        ), mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "render_first_outreach", return_value=template
+        ), mock.patch.object(
+            github_mailer, "_mark_sent"
+        ), mock.patch.object(
+            github_mailer.smtplib, "SMTP_SSL", _FakeSMTP
+        ):
+            sent, failed, did_smtp = github_mailer._send_batch(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                [school], ACTIVE_DOMAIN, False,
+            )
+
+        self.assertEqual((sent, failed, did_smtp), (1, 0, True))
+        parsed = email.message_from_string(captured["sendmail"][2])
+        expected_url = (
+            "https://gap-finder-ganitveer-production.up.railway.app"
+            "/api/gv-mailer/unsubscribe?email="
+            "school%40example.test"
+        )
+        self.assertEqual(
+            parsed["List-Unsubscribe"],
+            f"<mailto:contact@ganitveer.com>, <{expected_url}>",
+        )
+        self.assertEqual(
+            parsed["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click"
         )
 
 
