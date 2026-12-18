@@ -8,7 +8,7 @@ layout polish for email clients.
 ## Placeholders
 
 Templates use single-brace tokens, substituted with `str.replace` by
-`github_mailer.py`:
+`github_mailer.py` (first outreach) and `followup_mailer.py` (follow-up):
 
 - `{school_name}` — recipient school name
 - `{register_url}` — `https://www.ganitveer.com/register?ally=<url-encoded code>`
@@ -25,19 +25,21 @@ including values inside `href="..."` attributes.
 | `first_outreach_subject.txt` | **Live** | Subject line used by the daily mailer. |
 | `first_outreach.txt` | **Live** | Plain-text first outreach body (no `Subject:` line). |
 | `first_outreach.html` | **Live** | HTML alternative for the same first outreach email. |
-| `followup.txt` | Reference only | Plain-text follow-up body from the pack. Intentionally not loaded or sent yet. |
-| `followup_subject.txt` | Reference only | Follow-up subject from the pack. Intentionally not loaded or sent yet. |
+| `followup.txt` | **Live** | Plain-text follow-up body from the pack, sent by `followup_mailer.py` (plain text only; no HTML alternative). |
+| `followup_subject.txt` | **Live** | Follow-up subject from the pack (already begins `Re:`), sent by `followup_mailer.py`. |
 | `parent_whatsapp_message.txt` | Reference only | Copyable parent WhatsApp caption. Not included in or attached to any email. |
 | `instant_assessment_reply.txt` | Reference only | Manual reply template for families asking for another date. Not sent by the mailer. |
 
-## Why follow-up is deferred
+## Follow-up mailer
 
-The follow-up sequence (delayed send, same-thread headers, reply/opt-out
-exclusion, and a separate follow-up queue/workflow) is intentionally out of
-scope for this mailer change. The founder's cold-outreach inboxes are not
-actively monitored for replies yet, so sending automated follow-ups without
-reply/opt-out handling would be unsafe. `followup.txt` and
-`followup_subject.txt` are kept as inert references for that later work.
+`followup_mailer.py` sends at most one follow-up per school (via the separate
+`/cron/pending-followups` queue and daily `gv-followup-mailer.yml` workflow).
+A school is eligible only if its first outreach is `sent`/`opened`, at least
+`gv_followup_delay_days` have elapsed since `pushed_at`, it has not already
+received a follow-up, it is not in `gv_unsubscribes`, and it is not currently
+claimed. Follow-ups are threaded under the original email using
+`In-Reply-To`/`References` and share the same per-domain daily cap budget as
+first-touch sends.
 
 ## Attachments
 

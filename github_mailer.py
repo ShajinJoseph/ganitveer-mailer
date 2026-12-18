@@ -317,8 +317,13 @@ def _build_register_url(code: str) -> str:
 # ===========================================================================
 
 def send_smtp(smtp, from_email, from_name, to_email, subject, text_body,
-              html_body=None, attachment_paths=None) -> str:
-    """Build and send one email via SMTP SSL. Returns the generated Message-ID."""
+              html_body=None, attachment_paths=None, in_reply_to=None,
+              references=None) -> str:
+    """Build and send one email via SMTP SSL. Returns the generated Message-ID.
+
+    Optional in_reply_to/references set threading headers for follow-ups (the
+    original outbound Message-ID); the follow-up still gets its own new
+    Message-ID via make_msgid(domain=sender_domain)."""
     msg = MIMEMultipart("mixed")
     msg["Subject"] = subject
     msg["From"] = f"{from_name} <{from_email}>"
@@ -326,6 +331,13 @@ def send_smtp(smtp, from_email, from_name, to_email, subject, text_body,
     sender_domain = from_email.rsplit("@", 1)[1] if "@" in from_email else None
     message_id = make_msgid(domain=sender_domain)
     msg["Message-ID"] = message_id
+    for header, value in (
+        ("In-Reply-To", in_reply_to),
+        ("References", references),
+    ):
+        cleaned = str(value or "").strip().replace("\r", "").replace("\n", "")
+        if cleaned:
+            msg[header] = cleaned
 
     if html_body:
         alternative = MIMEMultipart("alternative")
@@ -685,6 +697,22 @@ def _fetch_pending(base, headers, limit=None, shard=None, shard_count=None):
     return resp.json() or []
 
 
+def _inter_send_delay() -> float:
+    """Non-uniform 45-180s delay between consecutive sends (reduces server load)."""
+    return random.choice([
+        random.uniform(45, 75),    # short pause - 50% of sends
+        random.uniform(45, 75),
+        random.uniform(45, 75),
+        random.uniform(45, 75),
+        random.uniform(45, 75),
+        random.uniform(75, 120),   # medium pause - 30% of sends
+        random.uniform(75, 120),
+        random.uniform(75, 120),
+        random.uniform(120, 180),  # long pause - 20% of sends
+        random.uniform(120, 180),
+    ])
+
+
 def _send_batch(base, headers, batch, domain, did_smtp):
     """Send to every school in `batch` using `domain`. A non-uniform 45-180s
     delay is applied before each send after the first; `did_smtp` is threaded
@@ -740,18 +768,7 @@ def _send_batch(base, headers, batch, domain, did_smtp):
 
         if did_smtp:
             # Non-uniform delay between sends - reduces server load
-            delay = random.choice([
-                random.uniform(45, 75),    # short pause - 50% of sends
-                random.uniform(45, 75),
-                random.uniform(45, 75),
-                random.uniform(45, 75),
-                random.uniform(45, 75),
-                random.uniform(75, 120),   # medium pause - 30% of sends
-                random.uniform(75, 120),
-                random.uniform(75, 120),
-                random.uniform(120, 180),  # long pause - 20% of sends
-                random.uniform(120, 180),
-            ])
+            delay = _inter_send_delay()
             print(f"[github-mailer] sleeping {delay:.1f}s before next send")
             time.sleep(delay)
 
