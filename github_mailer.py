@@ -756,10 +756,10 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             time.sleep(delay)
 
         try:
-            send_smtp(smtp, from_email, from_name, to_email,
-                      template["subject"], template["text_body"],
-                      html_body=template["html_body"],
-                      attachment_paths=attachment_paths)
+            message_id = send_smtp(smtp, from_email, from_name, to_email,
+                                   template["subject"], template["text_body"],
+                                   html_body=template["html_body"],
+                                   attachment_paths=attachment_paths)
         except MissingAttachmentError as e:
             print(f"[github-mailer] school {school_id}: skipping - {e}")
             did_smtp = True
@@ -772,7 +772,10 @@ def _send_batch(base, headers, batch, domain, did_smtp):
         else:
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): "
                   f"sent (template={template['template_id']})")
-            _mark_sent(base, headers, school_id, domain_id, template["subject"])
+            _mark_sent(
+                base, headers, school_id, domain_id, template["subject"],
+                message_id=message_id,
+            )
             sent += 1
         did_smtp = True
 
@@ -943,11 +946,18 @@ def main() -> int:
     return _run_all_domains(base, headers)
 
 
-def _mark_sent(base, headers, school_id, domain_id, subject) -> None:
+def _mark_sent(base, headers, school_id, domain_id, subject, message_id=None) -> None:
+    payload = {
+        "school_id": school_id,
+        "domain_id": domain_id,
+        "subject": subject,
+    }
+    if message_id:
+        payload["message_id"] = message_id
     try:
         r = requests.post(
             f"{base}/cron/mark-sent", headers=headers, timeout=HTTP_TIMEOUT,
-            json={"school_id": school_id, "domain_id": domain_id, "subject": subject},
+            json=payload,
         )
         r.raise_for_status()
     except Exception as e:

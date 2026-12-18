@@ -286,5 +286,80 @@ class SendTestModeTests(unittest.TestCase):
         result["mock_mark_failed"].assert_not_called()
 
 
+class MessageIdPersistenceTests(unittest.TestCase):
+    def test_mark_sent_payload_includes_message_id_when_given(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_sent(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, 7, "Hello", message_id="<abc-123@example.test>",
+            )
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["school_id"], 12)
+        self.assertEqual(payload["domain_id"], 7)
+        self.assertEqual(payload["subject"], "Hello")
+        self.assertEqual(payload["message_id"], "<abc-123@example.test>")
+
+    def test_mark_sent_payload_omits_message_id_when_absent(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_sent(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, 7, "Hello",
+            )
+        self.assertNotIn("message_id", post.call_args.kwargs["json"])
+
+    def test_send_batch_captures_send_smtp_message_id_for_mark_sent(self):
+        school = {
+            "id": 5,
+            "email": "school@example.test",
+            "school_name": "Example School",
+            "city": "Bengaluru",
+        }
+        template = {
+            "subject": "GanitVeer for Example School",
+            "text_body": "plain body",
+            "html_body": "<p>html body</p>",
+            "template_id": "s2_first_text_html",
+        }
+        with mock.patch.object(
+            github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
+        ), mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "render_first_outreach", return_value=template
+        ), mock.patch.object(
+            github_mailer, "send_smtp",
+            return_value="<captured-id@example.test>",
+        ) as send_smtp, mock.patch.object(
+            github_mailer, "_mark_sent"
+        ) as mark_sent:
+            sent, failed, did_smtp = github_mailer._send_batch(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                [school], ACTIVE_DOMAIN, False,
+            )
+        self.assertEqual((sent, failed, did_smtp), (1, 0, True))
+        send_smtp.assert_called_once()
+        mark_sent.assert_called_once()
+        self.assertEqual(mark_sent.call_args.args[:5], (
+            "https://railway.example.test/api/gv-mailer",
+            {"X-Cron-Secret": "secret"},
+            5,
+            7,
+            template["subject"],
+        ))
+        self.assertEqual(
+            mark_sent.call_args.kwargs["message_id"],
+            "<captured-id@example.test>",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
