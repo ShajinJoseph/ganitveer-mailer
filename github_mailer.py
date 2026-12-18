@@ -22,7 +22,8 @@ file); this script stays self-contained apart from `requests` and the stdlib.
 Env vars:
   RAILWAY_API_URL, CRON_SECRET,
   GV_ADMIN_URL, GV_CRON_SECRET,
-  SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, FROM_EMAIL, FROM_NAME,
+  SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, FROM_EMAIL, FROM_NAME
+  (fallback only; production resolves SMTP creds from the sender domain record),
   PARENT_BROCHURE_FORMAT (optional: "jpg" default, or "pdf" alternative)
   (SMTP_PORT is no longer used: the connection is SSL, hardcoded to port 465.)
 
@@ -31,7 +32,7 @@ Offline CLI modes (no network or SMTP calls):
   python github_mailer.py --validate
 
 Manual end-to-end test send (real Ally-code issuance + real SMTP, isolated from
-the school queue; reads SMTP_* / FROM_* directly from env):
+the school queue; resolves a real sender domain from the Railway backend):
   python github_mailer.py --send-test --to you@example.com \
       [--school-name NAME] [--city CITY]
 """
@@ -537,13 +538,40 @@ def validate_templates() -> int:
 # Manual end-to-end test send
 # ===========================================================================
 
+def _fetch_test_domain(base, headers):
+    """Resolve a real enabled sender domain for a manual test send.
+
+    Prefers ``/cron/active-domain`` (least-used enabled domain under its daily
+    cap). If every domain is at its cap (null/empty), falls back to
+    ``/cron/domains`` and picks the first enabled domain, ignoring caps. Both
+    are read-only GETs and do not increment any send counters.
+    """
+    resp = requests.get(f"{base}/cron/active-domain", headers=headers,
+                        timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    domain = resp.json()
+    if domain:
+        return domain
+
+    resp = requests.get(f"{base}/cron/domains", headers=headers,
+                        timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    payload = resp.json()
+    domains = payload.get("domains") if isinstance(payload, dict) else payload
+    for candidate in domains or []:
+        if candidate.get("enabled"):
+            return candidate
+    return None
+
+
 def run_test_send(to_email: str, school_name: str, city: str) -> int:
     """Send one real production-identical email to a single test recipient.
 
-    Uses the real ``_issue_ally_code`` admin call and the real ``send_smtp``
-    MIME builder, but resolves SMTP creds directly from env (there is no sender
-    domain in test mode) and keeps the recipient completely away from the
-    school queue and send/fail bookkeeping.
+    Clones the production send path: resolves a real sender domain from the
+    Railway backend, builds SMTP creds via ``_smtp_config(domain)``, issues the
+    Ally code via ``_issue_ally_code``, renders ``render_first_outreach``, and
+    sends via ``send_smtp``. Differs only in the recipient and in never touching
+    the school queue or send/fail bookkeeping.
     """
     to_email = (to_email or "").strip()
     if not to_email or "@" not in to_email:
@@ -554,15 +582,25 @@ def run_test_send(to_email: str, school_name: str, city: str) -> int:
     city = (city or "").strip() or TEST_SEND_DEFAULT_CITY
 
     # TEST SEND ISOLATION: this path never calls /cron/pending-schools,
-    # /cron/active-domain, /cron/domain-by-name, /cron/mark-sent, or
-    # /cron/mark-failed. It neither reads nor mutates the real school queue.
-    smtp = {
-        "host": _require_env("SMTP_HOST"),
-        "username": _require_env("SMTP_USERNAME"),
-        "password": _require_env("SMTP_PASSWORD"),
-    }
-    from_email = _require_env("FROM_EMAIL")
-    from_name = (_env("FROM_NAME", "GanitVeer Team") or "GanitVeer Team")
+    # /cron/mark-sent, or /cron/mark-failed. It only reads a sender domain via
+    # the read-only /cron/active-domain (or /cron/domains fallback), which does
+    # not increment any send counters.
+    api_url = _require_env("RAILWAY_API_URL").rstrip("/")
+    cron_secret = _require_env("CRON_SECRET")
+    headers = {"X-Cron-Secret": cron_secret}
+    base = f"{api_url}/api/gv-mailer"
+
+    try:
+        domain = _fetch_test_domain(base, headers)
+    except Exception as e:
+        print(f"{TEST_SEND_PREFIX} failed: could not fetch sender domain: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    if not domain:
+        print(f"{TEST_SEND_PREFIX} failed: no enabled sender domain available",
+              file=sys.stderr)
+        return 1
+    smtp, from_email, from_name = _smtp_config(domain)
 
     try:
         attachment_paths = _resolve_attachment_paths(first_outreach_attachments())

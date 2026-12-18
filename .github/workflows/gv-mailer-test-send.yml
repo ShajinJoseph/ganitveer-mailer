@@ -1,9 +1,10 @@
 name: GanitVeer Mailer Test Send (manual)
 
 # MANUAL ONLY — sends one real, production-identical Season 2 email to a test
-# recipient. It calls the real Ally-code admin endpoint and real SMTP, but is
-# fully isolated from the school queue: it never calls pending-schools,
-# mark-sent, or mark-failed. Never add a push/schedule trigger.
+# recipient. It resolves a real sender domain from the Railway backend, calls
+# the real Ally-code admin endpoint and real SMTP, but is fully isolated from
+# the school queue: it never calls pending-schools, mark-sent, or mark-failed.
+# Never add a push/schedule trigger.
 
 on:
   workflow_dispatch:
@@ -55,11 +56,8 @@ jobs:
         env:
           GV_ADMIN_URL: ${{ secrets.GV_ADMIN_URL }}
           GV_CRON_SECRET: ${{ secrets.GV_CRON_SECRET }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
-          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-          FROM_EMAIL: ${{ secrets.FROM_EMAIL }}
-          FROM_NAME: ${{ secrets.FROM_NAME }}
+          RAILWAY_API_URL: ${{ secrets.RAILWAY_API_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
           PARENT_BROCHURE_FORMAT: jpg
           TO_EMAIL: ${{ inputs.to_email }}
           SCHOOL_NAME: ${{ inputs.school_name }}

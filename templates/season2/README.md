@@ -92,9 +92,12 @@ Trigger it from GitHub (manual only, no schedule/push trigger):
    ```
 
 Required repo Actions secrets: `GV_ADMIN_URL`, `GV_CRON_SECRET` (for real Ally
-code issuance), plus `SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
-`FROM_EMAIL`, and `FROM_NAME` (same SMTP secrets as the daily workflow). Run
-the same mode locally with:
+code issuance), plus `RAILWAY_API_URL` and `CRON_SECRET` (to fetch a real
+enabled sender domain from the Railway backend). SMTP credentials and the From
+identity come from that domain record, exactly as in production — the
+`SMTP_HOST`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `FROM_EMAIL`, and `FROM_NAME`
+env vars are only a fallback in `_smtp_config()` and are not required for
+`--send-test` (or production). Run the same mode locally with:
 
 ```bash
 python github_mailer.py --send-test --to you@example.com \

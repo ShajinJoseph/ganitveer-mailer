@@ -27,25 +27,70 @@ class _FakeResponse:
         return self._payload
 
 
+ACTIVE_DOMAIN = {
+    "id": 7,
+    "domain": "mail.example.test",
+    "enabled": 1,
+    "smtp_host": "smtp.example.test",
+    "smtp_port": 465,
+    "smtp_username": "smtp-user",
+    "smtp_password": "smtp-pass",
+    "from_email": "hello@example.test",
+    "from_name": "GanitVeer Test",
+    "daily_cap": 100,
+    "today_sends": 3,
+}
+
+CAPPED_DOMAIN = {
+    "id": 9,
+    "domain": "capped.example.test",
+    "enabled": 1,
+    "smtp_host": "smtp-capped.example.test",
+    "smtp_port": 465,
+    "smtp_username": "capped-user",
+    "smtp_password": "capped-pass",
+    "from_email": "capped@example.test",
+    "from_name": "GanitVeer Capped",
+    "daily_cap": 100,
+    "today_sends": 100,
+}
+
+DISABLED_DOMAIN = {
+    "id": 8,
+    "domain": "disabled.example.test",
+    "enabled": 0,
+    "smtp_host": "smtp-disabled.example.test",
+    "smtp_port": 465,
+    "smtp_username": "disabled-user",
+    "smtp_password": "disabled-pass",
+    "from_email": "disabled@example.test",
+    "from_name": "GanitVeer Disabled",
+    "daily_cap": 100,
+    "today_sends": 0,
+}
+
+
 class SendTestModeTests(unittest.TestCase):
-    def test_send_test_isolated_from_queue_and_uses_real_service_functions(self):
+    def _run_send_test(self, get_side_effect, env_extra=None):
         env = {
             "GV_ADMIN_URL": "https://admin.example.test",
             "GV_CRON_SECRET": "cron-secret-for-test",
-            "SMTP_HOST": "smtp.example.test",
-            "SMTP_USERNAME": "smtp-user",
-            "SMTP_PASSWORD": "smtp-pass",
-            "FROM_EMAIL": "hello@example.test",
-            "FROM_NAME": "GanitVeer Test",
+            "RAILWAY_API_URL": "https://railway.example.test",
+            "CRON_SECRET": "railway-cron-secret",
             "PARENT_BROCHURE_FORMAT": "jpg",
         }
+        if env_extra:
+            env.update(env_extra)
         fake_ally_response = _FakeResponse({
             "code": "GV/S2+TEST",
             "institutionName": github_mailer.TEST_SEND_DEFAULT_SCHOOL_NAME,
         })
 
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(github_mailer.requests, "get") as mock_get, \
+                mock.patch.object(
+                    github_mailer.requests, "get",
+                    side_effect=get_side_effect,
+                ) as mock_get, \
                 mock.patch.object(
                     github_mailer.requests, "post",
                     return_value=fake_ally_response,
@@ -65,12 +110,47 @@ class SendTestModeTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 rc = github_mailer.main()
 
-        self.assertEqual(rc, 0)
+        return {
+            "rc": rc,
+            "output": output.getvalue(),
+            "mock_get": mock_get,
+            "mock_post": mock_post,
+            "mock_send_smtp": mock_send_smtp,
+            "mock_mark_sent": mock_mark_sent,
+            "mock_mark_failed": mock_mark_failed,
+        }
+
+    def test_send_test_isolated_from_queue_and_uses_real_service_functions(self):
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/active-domain"):
+                return _FakeResponse(ACTIVE_DOMAIN)
+            raise AssertionError(f"unexpected GET {url}")
+
+        result = self._run_send_test(fake_get)
+        self.assertEqual(result["rc"], 0)
+        mock_get = result["mock_get"]
+        mock_post = result["mock_post"]
+        mock_send_smtp = result["mock_send_smtp"]
+
+        # Domain lookup is the only GET, and it is read-only.
+        mock_get.assert_called_once()
+        get_url = mock_get.call_args.args[0]
+        self.assertEqual(
+            get_url,
+            "https://railway.example.test/api/gv-mailer/cron/active-domain",
+        )
+        self.assertEqual(
+            mock_get.call_args.kwargs["headers"],
+            {"X-Cron-Secret": "railway-cron-secret"},
+        )
+        self.assertEqual(
+            mock_get.call_args.kwargs["timeout"],
+            github_mailer.HTTP_TIMEOUT,
+        )
 
         # Never touches the school queue or send/fail bookkeeping.
-        mock_get.assert_not_called()
-        mock_mark_sent.assert_not_called()
-        mock_mark_failed.assert_not_called()
+        result["mock_mark_sent"].assert_not_called()
+        result["mock_mark_failed"].assert_not_called()
         self.assertEqual(mock_post.call_count, 1)
         post_url = mock_post.call_args.args[0]
         self.assertEqual(
@@ -78,6 +158,7 @@ class SendTestModeTests(unittest.TestCase):
             "https://admin.example.test/api/admin/ally-referral-codes",
         )
         for forbidden in ("pending-schools", "mark-sent", "mark-failed"):
+            self.assertNotIn(forbidden, get_url)
             self.assertNotIn(forbidden, post_url)
         for call in mock_post.call_args_list:
             self.assertNotIn("pending-schools", call.args[0])
@@ -99,8 +180,8 @@ class SendTestModeTests(unittest.TestCase):
             },
         )
 
-        # Real send_smtp path with production-identical rendered content and
-        # both production attachments.
+        # Real send_smtp path with SMTP creds resolved from the domain record
+        # via _smtp_config(), production-identical content, and both attachments.
         mock_send_smtp.assert_called_once()
         send_args = mock_send_smtp.call_args.args
         send_kwargs = mock_send_smtp.call_args.kwargs
@@ -108,6 +189,7 @@ class SendTestModeTests(unittest.TestCase):
             send_args[0],
             {
                 "host": "smtp.example.test",
+                "port": 465,
                 "username": "smtp-user",
                 "password": "smtp-pass",
             },
@@ -132,7 +214,7 @@ class SendTestModeTests(unittest.TestCase):
         )
 
         # Clear, prefixed operator output.
-        stdout = output.getvalue()
+        stdout = result["output"]
         self.assertIn(
             "[github-mailer] TEST SEND — recipient: founder@example.com",
             stdout,
@@ -143,6 +225,65 @@ class SendTestModeTests(unittest.TestCase):
             "https://www.ganitveer.com/register?ally=GV%2FS2%2BTEST",
             stdout,
         )
+
+    def test_send_test_falls_back_to_first_enabled_domain_when_all_capped(self):
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/active-domain"):
+                return _FakeResponse(None)
+            if url.endswith("/cron/domains"):
+                return _FakeResponse({
+                    "count": 3,
+                    "domains": [DISABLED_DOMAIN, CAPPED_DOMAIN],
+                })
+            raise AssertionError(f"unexpected GET {url}")
+
+        result = self._run_send_test(fake_get)
+        self.assertEqual(result["rc"], 0)
+
+        get_urls = [call.args[0] for call in result["mock_get"].call_args_list]
+        self.assertEqual(
+            get_urls,
+            [
+                "https://railway.example.test/api/gv-mailer/cron/active-domain",
+                "https://railway.example.test/api/gv-mailer/cron/domains",
+            ],
+        )
+        for url in get_urls:
+            for forbidden in ("pending-schools", "mark-sent", "mark-failed"):
+                self.assertNotIn(forbidden, url)
+
+        # Picks the first enabled domain even though it is at its daily cap.
+        result["mock_send_smtp"].assert_called_once()
+        send_args = result["mock_send_smtp"].call_args.args
+        self.assertEqual(
+            send_args[0],
+            {
+                "host": "smtp-capped.example.test",
+                "port": 465,
+                "username": "capped-user",
+                "password": "capped-pass",
+            },
+        )
+        self.assertEqual(send_args[1], "capped@example.test")
+        self.assertEqual(send_args[2], "GanitVeer Capped")
+        self.assertEqual(send_args[3], "founder@example.com")
+        result["mock_mark_sent"].assert_not_called()
+        result["mock_mark_failed"].assert_not_called()
+
+    def test_send_test_fails_cleanly_when_no_enabled_domain_exists(self):
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/active-domain"):
+                return _FakeResponse(None)
+            if url.endswith("/cron/domains"):
+                return _FakeResponse({"count": 1, "domains": [DISABLED_DOMAIN]})
+            raise AssertionError(f"unexpected GET {url}")
+
+        result = self._run_send_test(fake_get)
+        self.assertEqual(result["rc"], 1)
+        result["mock_send_smtp"].assert_not_called()
+        result["mock_post"].assert_not_called()
+        result["mock_mark_sent"].assert_not_called()
+        result["mock_mark_failed"].assert_not_called()
 
 
 if __name__ == "__main__":
