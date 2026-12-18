@@ -60,6 +60,11 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
+      - name: Validate Season 2 templates and attachments
+        run: python github_mailer.py --validate
+        env:
+          PARENT_BROCHURE_FORMAT: jpg
+
       - name: Run GanitVeer mailer for ${{ matrix.domain }}
         run: python github_mailer.py
         env:
@@ -71,6 +76,7 @@ jobs:
           MAILER_SHARD: ${{ matrix.shard }}
           MAILER_SHARD_COUNT: 9
           MAX_PER_RUN: "100"
+          PARENT_BROCHURE_FORMAT: jpg
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}

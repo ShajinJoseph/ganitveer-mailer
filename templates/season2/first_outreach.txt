@@ -1,0 +1,40 @@
+Dear Principal,
+
+I’d like to invite {school_name} to GanitVeer Season 2, a national online maths championship for children aged 5–10.
+
+Through GanitVeer Allies, qualifying schools receive a framed award, public recognition on our website and a cash reward paid directly to the school.
+
+Silver   |   100+ verified registrations   |   ₹5,000
+Gold   |   500+ verified registrations   |   ₹20,000
+Diamond   |   1,000+ verified registrations   |   ₹35,000
+
+We announce awards after results, based on verified registrations credited to your school this season. https://www.ganitveer.com/allies
+
+₹1,00,000 in cash prizes for children
+
+One Champion wins ₹50,000 and five Achievers win ₹10,000 each. All six prizes are awarded on merit.
+
+A private skill report for every participant
+
+The attached sample analytical report highlights strengths and areas to explore across six maths skills, from recognising patterns to reading picture charts. It includes activities for home and notes parents can share with teachers.
+
+Every participant receives a digital report and certificate after results, plus a puzzle gift delivered home. There is no public leaderboard.
+
+Sunday, 11 April 2027  |  Online from home  |  ₹590 including GST
+
+Children can start any time from 5 PM to 9 PM IST and have 60 minutes to finish. Each registered child receives one question every Sunday before the event to get familiar with the video stories.
+
+Please share the attached parent brochure with families of children aged 5–10 using either your school’s link or GV-Code. Participation is optional. Parents register and pay us directly. We handle the rest.
+
+Championship registration
+{register_url}
+School GV-Code  {ally_code}
+
+Warm regards,
+Shajin Joseph
+Co-founder, GanitVeer
+IgniVeer Ventures LLP, Bengaluru
+contact@ganitveer.com
+
+Unsubscribe from school emails
+{unsubscribe_url}

@@ -6,32 +6,45 @@ serves the work queue and records results via the /api/gv-mailer/cron/*
 endpoints, all gated by the X-Cron-Secret header.
 
 Flow per run:
-  1. GET  /cron/pending-schools   -> today's batch (schools with no outreach row)
+  1. GET  /cron/pending-schools   -> today's batch (unchanged queue semantics)
   2. GET  /cron/active-domain     -> least-used sender domain (with SMTP creds)
   3. for each school, up to the domain's remaining daily cap:
-       - render an email from the 10 inline templates
-       - send via smtplib SMTP over SSL (port 465)
+       - issue/get the school's Ally referral code and build its register URL
+       - render the Season 2 first-outreach email (plain text + HTML)
+       - send as multipart/mixed (multipart/alternative + attachments)
        - POST /cron/mark-sent  or  /cron/mark-failed
-       - sleep random 50-70s between sends
+       - sleep random 45-180s between sends
        - stop once the domain's daily cap is reached
 
-This file deliberately has NO imports from the Railway app: the template logic
-is copied inline so the runner needs only `requests` (stdlib covers the rest).
+The Season 2 templates live in templates/season2/ (loaded relative to this
+file); this script stays self-contained apart from `requests` and the stdlib.
 
 Env vars:
   RAILWAY_API_URL, CRON_SECRET,
   GV_ADMIN_URL, GV_CRON_SECRET,
-  SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, FROM_EMAIL, FROM_NAME
+  SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, FROM_EMAIL, FROM_NAME,
+  PARENT_BROCHURE_FORMAT (optional: "jpg" default, or "pdf" alternative)
   (SMTP_PORT is no longer used: the connection is SSL, hardcoded to port 465.)
+
+CLI modes (no network or SMTP calls):
+  python github_mailer.py --preview
+  python github_mailer.py --validate
 """
 
+import argparse
+import html
 import os
 import random
+import re
 import smtplib
 import sys
 import time
+from email.encoders import encode_base64
+from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import make_msgid
+from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
@@ -40,119 +53,70 @@ import requests
 HTTP_TIMEOUT = 30
 SMTP_TIMEOUT = 30
 
-# Base URL for the parent-facing registration page. The per-school Ally code
-# is appended as ?ally=<code> so registrations can be attributed to the school.
-ALLY_REGISTER_BASE_URL = "https://ganitveer.com/register"
+ROOT_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = ROOT_DIR / "templates" / "season2"
+ASSETS_DIR = ROOT_DIR / "assets"
+
+# Base URLs on the canonical www host (both apex and www resolve to www).
+ALLY_REGISTER_BASE_URL = "https://www.ganitveer.com/register"
+UNSUBSCRIBE_BASE_URL = "https://www.ganitveer.com/unsubscribe"
+
+SEASON2_FIRST_TEMPLATE_ID = "s2_first_text_html"
+REQUIRED_PLACEHOLDERS = (
+    "school_name",
+    "register_url",
+    "ally_code",
+    "unsubscribe_url",
+)
+
+# Default attachments: WhatsApp-friendly parent brochure + anonymised sample
+# skill report. The PDF brochure is the PARENT_BROCHURE_FORMAT=pdf alternative.
+# GanitVeer_Allies_Institutions.pdf is kept in assets/ for manual reference
+# only and is intentionally not auto-attached.
+SAMPLE_SKILL_REPORT_ASSET = "GanitVeer_Sample_Skill_Report.pdf"
+PARENT_BROCHURE_ASSETS = {
+    "jpg": "GanitVeer_For_Parents.jpg",
+    "pdf": "GanitVeer_For_Parents.pdf",
+}
+
+ATTACHMENT_CONTENT_TYPES = {
+    ".pdf": ("application", "pdf"),
+    ".jpg": ("image", "jpeg"),
+    ".jpeg": ("image", "jpeg"),
+    ".txt": ("text", "plain"),
+}
+
+# Season 1 copy/facts that must not leak back into the live Season 2 templates.
+FORBIDDEN_SEASON1_PATTERNS = (
+    ("old event date", re.compile(r"29\s+November\s+2026")),
+    ("old start time", re.compile(r"5:00\s+PM\s+IST")),
+    ("old duration wording", re.compile(r"Around\s+20[–-]30\s+minutes")),
+    ("old ranking wording", re.compile(r"no\s+public\s+rank\s+list")),
+    ("old prize wording", re.compile(r"fixed\s+prize\s+pool", re.IGNORECASE)),
+    ("old prize wording", re.compile(r"GanitVeer\s+Champion")),
+    ("old prize wording", re.compile(r"GanitVeer\s+Achievers")),
+    ("old signature title", re.compile(r"Founder,\s*GanitVeer")),
+    ("apex host", re.compile(r"https://ganitveer\.com")),
+)
+
+_UNRESOLVED_TOKEN_RE = re.compile(r"\{[^{}\r\n]*\}")
+_SUBJECT_PREFIX_RE = re.compile(r"^\s*subject\s*:", re.IGNORECASE)
+
+SAMPLE_SCHOOL_NAME = "St. Mary's & St. Joseph's School"
+SAMPLE_ALLY_CODE = "GV/S2+DEMO"
+SAMPLE_UNSUBSCRIBE_EMAIL = "principal+preview@example.org"
+
+
+class TemplateError(Exception):
+    """Problem loading, rendering, or validating a mailer template."""
+
+
+class MissingAttachmentError(Exception):
+    """A required attachment asset is missing from disk."""
 
 
 # ===========================================================================
-# Inline email templates (copied from ganitveer_mailer/gv_mailer_email_gen.py;
-# intentionally NOT imported so this script stays self-contained).
-# ===========================================================================
-
-_GREETING = "Dear Principal,"
-
-_CORE = """Through animated stories and video questions, children explore mathematical ideas, notice patterns and reason through playful challenges. No preparation is needed, and the questions are not tied to a particular school syllabus. Our aim is to make children feel curious about maths and appreciated for taking part.
-
-For parents, the experience offers an individual skill report that helps them understand their child's strengths and areas to explore further.
-
-We would appreciate you taking a look at the experience and considering whether it would interest your school's families:
-{register_url}
-
-What children receive
-* An individual skill report for every child who participates.
-* A hands-on puzzle gift delivered to every registered child's home.
-* A personalised participation certificate by email.
-
-Participation details
-* Date: Sunday, 29 November 2026
-* Time: 5:00 PM IST
-* Format: Online, from home, using a phone, tablet or computer
-* Duration: Around 20–30 minutes, with up to 60 minutes allowed
-* Registration fee: ₹590 inclusive of GST
-
-A fixed prize pool of ₹1,00,000 recognises six children: ₹50,000 for one GanitVeer Champion and ₹10,000 each for five GanitVeer Achievers. Every participant is appreciated, and no public rank list is published.
-
-Parents register directly through the website: {register_url}
-
-Your GanitVeer Ally code: {ally_code}
-
-School staff do not need to collect fees, manage registrations or invigilate."""
-
-_SIGNATURE = """Warm regards,
-Shajin Joseph
-Founder, GanitVeer
-IgniVeer Ventures LLP, Bengaluru
-contact@ganitveer.com
-https://ganitveer.com
-
-To stop receiving emails from us, unsubscribe here: {unsubscribe_url}"""
-
-_SUBJECTS = [
-    "GanitVeer: a joyful maths experience for children aged 5 to 10",
-    "GanitVeer: a thinking experience in maths for children aged 5 to 10",
-    "GanitVeer: an individual skill report for every child aged 5 to 10",
-    "GanitVeer: a national online maths championship for children aged 5 to 10",
-    "GanitVeer: maths children aged 5 to 10 can enjoy from home",
-    "GanitVeer: playful maths challenges for children aged 5 to 10",
-    "GanitVeer: a maths experience where every child aged 5 to 10 is appreciated",
-    "GanitVeer: a home-based maths championship for children aged 5 to 10",
-    "GanitVeer: no preparation needed, a maths experience for children aged 5 to 10",
-    "GanitVeer: an invitation for children aged 5 to 10 to think and explore",
-]
-
-_OPENINGS = [
-    "We would like to invite children aged 5 to 10 at {school_name} to GanitVeer, a national online mathematics championship designed as a joyful thinking experience.",
-    "We would like to introduce {school_name} to GanitVeer, a national online mathematics championship for children aged 5 to 10, where each child receives an individual skill report that helps parents understand their strengths and the areas they might explore next.",
-    "It is a pleasure to write to {school_name} about GanitVeer, a national online mathematics championship created for children aged 5 to 10 to enjoy maths as a joyful thinking experience.",
-    "We would be delighted to welcome children aged 5 to 10 from {school_name} to GanitVeer, a national online mathematics championship that children take part in from the comfort of home.",
-    "We are writing to {school_name} to share GanitVeer, a national online mathematics championship designed so that children aged 5 to 10 can explore mathematical ideas with curiosity and enjoyment.",
-    "We would like to tell you about GanitVeer, a national online mathematics championship for children aged 5 to 10, and to ask whether {school_name} might consider sharing this opportunity with its families.",
-    "Every child deserves to feel curious about maths, and GanitVeer was created with that in mind. We would like to invite children aged 5 to 10 at {school_name} to take part in this national online mathematics championship.",
-    "We are writing to {school_name} to introduce GanitVeer, a national online mathematics championship for children aged 5 to 10 that is designed to be enjoyed at home, with no preparation needed.",
-    "Children aged 5 to 10 at {school_name} are warmly invited to GanitVeer, a national online mathematics championship where every participant is appreciated and every child is recognised for taking part.",
-    "We would like to share GanitVeer with you and your team at {school_name}. It is a national online mathematics championship that invites children aged 5 to 10 to explore mathematical ideas, notice patterns and enjoy thinking through playful challenges.",
-]
-
-_CLOSINGS = [
-    "If you find the experience worthwhile, would you share the attached parent information with families of children aged 5 to 10? We have also attached details of GanitVeer Allies, our school recognition programme.\n\nWe would be happy to answer any questions and would welcome your thoughts.",
-    "If GanitVeer feels like a good fit for your families, we would be grateful if you would share the attached parent information with them. We would also be glad to answer any questions you may have.",
-    "Should you feel this would be valuable for your school's families, we would warmly welcome your help in sharing the attached parent information with them. Any questions you have are most welcome.",
-    "If you think this might interest your school's families, would you consider passing the attached parent information on to them? We would be happy to talk through anything you would like to know.",
-    "We would be grateful if you would consider sharing the attached parent information with families of children aged 5 to 10, if it feels right for your school. The attached details of GanitVeer Allies describe our school recognition programme, and we are always glad to answer questions.",
-    "If this seems worthwhile to you, sharing the attached parent information with your families would mean a great deal to us. Please do write back with any questions.",
-    "If you feel this could be of interest to your school community, we would be grateful if you could share the attached parent information with families of children aged 5 to 10. We would welcome the chance to answer any questions.",
-    "We would be delighted if you chose to share the attached parent information with your families, should it feel like a good fit. Details of GanitVeer Allies, our school recognition programme, are attached as well, and any questions you may have are warmly welcome.",
-    "If you find this worth passing on, we would be grateful for your help in sharing the attached parent information with families of children aged 5 to 10. We would be happy to answer any questions, and we would value your thoughts.",
-    "Should you feel able to share the attached parent information with your families, we would be most grateful. The attached GanitVeer Allies details set out our school recognition programme, and we would be pleased to answer any questions or hear your thoughts.",
-]
-
-
-def _build_body(opening: str, closing: str) -> str:
-    return "\n\n".join([_GREETING, opening, _CORE, closing, _SIGNATURE])
-
-
-EMAIL_TEMPLATES = [
-    {"subject": subject, "body": _build_body(opening, closing)}
-    for subject, opening, closing in zip(_SUBJECTS, _OPENINGS, _CLOSINGS)
-]
-
-
-def get_random_template(school_name: str, recipient_email: str = "",
-                        register_url: str = "", ally_code: str = "") -> dict:
-    """Pick one of the ten templates at random and substitute the school name,
-    the per-recipient unsubscribe URL, the register link and the Ally code."""
-    unsubscribe_url = f"https://ganitveer.com/unsubscribe?email={recipient_email}"
-    template = random.choice(EMAIL_TEMPLATES)
-    body = template["body"].replace("{school_name}", school_name)
-    body = body.replace("{unsubscribe_url}", unsubscribe_url)
-    body = body.replace("{register_url}", register_url)
-    body = body.replace("{ally_code}", ally_code)
-    return {"subject": template["subject"], "body": body}
-
-
-# ===========================================================================
-# Config
+# Config helpers
 # ===========================================================================
 
 def _require_env(name: str) -> str:
@@ -174,6 +138,117 @@ def _mask_email(email: str) -> str:
     local, domain = email.split("@", 1)
     masked_local = local[:2] + "****" if len(local) > 2 else "****"
     return f"{masked_local}@{domain}"
+
+
+# ===========================================================================
+# Season 2 template loading and rendering
+# ===========================================================================
+
+def _read_template(filename: str) -> str:
+    path = TEMPLATES_DIR / filename
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise TemplateError(f"could not read template {path}: {e}") from e
+
+
+def _validate_render_values(values: dict) -> None:
+    missing = [
+        key for key in REQUIRED_PLACEHOLDERS
+        if not str(values.get(key) or "").strip()
+    ]
+    if missing:
+        raise TemplateError(
+            "missing or empty template value(s): " + ", ".join(missing)
+        )
+
+
+def _substitute(template: str, values: dict, *, escape_html: bool,
+                label: str) -> str:
+    _validate_render_values(values)
+    rendered = template
+    for key in REQUIRED_PLACEHOLDERS:
+        value = str(values.get(key))
+        if escape_html:
+            value = html.escape(value, quote=True)
+        rendered = rendered.replace("{" + key + "}", value)
+    unresolved = sorted(set(_UNRESOLVED_TOKEN_RE.findall(rendered)))
+    if unresolved:
+        raise TemplateError(
+            f"unresolved placeholder token(s) in {label}: "
+            + ", ".join(unresolved)
+        )
+    return rendered
+
+
+def render_plain(template: str, values: dict, label: str = "template") -> str:
+    """Substitute placeholders in plain text with no HTML escaping."""
+    return _substitute(template, values, escape_html=False, label=label)
+
+
+def render_html(template: str, values: dict, label: str = "template") -> str:
+    """Substitute placeholders in HTML, escaping every value (including in
+    href/attribute positions) with html.escape(..., quote=True)."""
+    return _substitute(template, values, escape_html=True, label=label)
+
+
+def render_first_outreach(school_name: str, register_url: str,
+                          ally_code: str, unsubscribe_url: str) -> dict:
+    """Render the Season 2 first outreach subject, plain text, and HTML."""
+    values = {
+        "school_name": (school_name or "").strip() or "your school",
+        "register_url": (register_url or "").strip(),
+        "ally_code": (ally_code or "").strip(),
+        "unsubscribe_url": (unsubscribe_url or "").strip(),
+    }
+    subject_template = _read_template("first_outreach_subject.txt").strip()
+    text_template = _read_template("first_outreach.txt")
+    html_template = _read_template("first_outreach.html")
+    return {
+        "subject": render_plain(subject_template, values, "first_outreach_subject.txt"),
+        "text_body": render_plain(text_template, values, "first_outreach.txt"),
+        "html_body": render_html(html_template, values, "first_outreach.html"),
+        "template_id": SEASON2_FIRST_TEMPLATE_ID,
+    }
+
+
+def _build_unsubscribe_url(recipient_email: str) -> str:
+    return f"{UNSUBSCRIBE_BASE_URL}?email={quote(recipient_email, safe='')}"
+
+
+# ===========================================================================
+# Attachment manifest
+# ===========================================================================
+
+def _parent_brochure_asset() -> str:
+    fmt = (_env("PARENT_BROCHURE_FORMAT", "jpg") or "jpg").lower()
+    if fmt not in PARENT_BROCHURE_ASSETS:
+        raise TemplateError(
+            "PARENT_BROCHURE_FORMAT must be 'jpg' or 'pdf', got "
+            f"{fmt!r}"
+        )
+    return PARENT_BROCHURE_ASSETS[fmt]
+
+
+def first_outreach_attachments() -> list:
+    """Return the required attachment filenames for the first outreach email."""
+    return [_parent_brochure_asset(), SAMPLE_SKILL_REPORT_ASSET]
+
+
+def _resolve_attachment_paths(names) -> list:
+    resolved = []
+    missing = []
+    for name in names:
+        path = ASSETS_DIR / name
+        if path.is_file():
+            resolved.append(path)
+        else:
+            missing.append(str(path))
+    if missing:
+        raise MissingAttachmentError(
+            "missing required attachment(s): " + ", ".join(missing)
+        )
+    return resolved
 
 
 # ===========================================================================
@@ -231,46 +306,226 @@ def _build_register_url(code: str) -> str:
 # SMTP send
 # ===========================================================================
 
-def send_smtp(smtp, from_email, from_name, to_email, subject, body) -> None:
-    """Send one email via SMTP SSL with the GanitVeer PDFs attached."""
-    import pathlib
-    from email.mime.application import MIMEApplication
-    # MIMEMultipart and MIMEText are imported at module top.
-
-    msg = MIMEMultipart()
+def send_smtp(smtp, from_email, from_name, to_email, subject, text_body,
+              html_body=None, attachment_paths=None) -> str:
+    """Build and send one email via SMTP SSL. Returns the generated Message-ID."""
+    msg = MIMEMultipart("mixed")
     msg["Subject"] = subject
     msg["From"] = f"{from_name} <{from_email}>"
     msg["To"] = to_email
-    msg.attach(MIMEText(body, "plain", "utf-8"))
+    sender_domain = from_email.rsplit("@", 1)[1] if "@" in from_email else None
+    message_id = make_msgid(domain=sender_domain)
+    msg["Message-ID"] = message_id
 
-    # Attach the GanitVeer PDFs. Each is skipped independently if missing, so
-    # a single absent file never blocks the email or the other attachment.
-    attachments_dir = pathlib.Path(__file__).parent / "assets"
-    for pdf_name in (
-        "GanitVeer_Allies_Institutions.pdf",
-        "GanitVeer_For_Parents.pdf",
-    ):
-        pdf_path = attachments_dir / pdf_name
-        if pdf_path.exists():
-            with open(pdf_path, "rb") as f:
-                attachment = MIMEApplication(f.read(), _subtype="pdf")
-                attachment.add_header(
-                    "Content-Disposition",
-                    "attachment",
-                    filename=pdf_name
-                )
-                msg.attach(attachment)
-            print(f"[github-mailer] attached {pdf_name} ({pdf_path.stat().st_size // 1024}KB)")
-        else:
-            print(f"[github-mailer] WARNING: attachment not found at {pdf_path}")
+    if html_body:
+        alternative = MIMEMultipart("alternative")
+        alternative.attach(MIMEText(text_body, "plain", "utf-8"))
+        alternative.attach(MIMEText(html_body, "html", "utf-8"))
+        msg.attach(alternative)
+    else:
+        msg.attach(MIMEText(text_body, "plain", "utf-8"))
+
+    for raw_path in attachment_paths or []:
+        path = Path(raw_path)
+        if not path.is_file():
+            raise MissingAttachmentError(f"missing required attachment: {path}")
+        suffix = path.suffix.lower()
+        if suffix not in ATTACHMENT_CONTENT_TYPES:
+            raise TemplateError(f"unsupported attachment type: {path.name}")
+        maintype, subtype = ATTACHMENT_CONTENT_TYPES[suffix]
+        part = MIMEBase(maintype, subtype)
+        part.set_payload(path.read_bytes())
+        encode_base64(part)
+        part.add_header(
+            "Content-Disposition",
+            "attachment",
+            filename=path.name,
+        )
+        msg.attach(part)
+        print(f"[github-mailer] attached {path.name} "
+              f"({path.stat().st_size // 1024}KB)")
 
     with smtplib.SMTP_SSL(smtp["host"], 465, timeout=SMTP_TIMEOUT) as server:
         server.login(smtp["username"], smtp["password"])
         server.sendmail(from_email, [to_email], msg.as_string())
+    return message_id
 
 
 # ===========================================================================
-# Main
+# Preview and validation (no network / SMTP)
+# ===========================================================================
+
+def _sample_values() -> dict:
+    return {
+        "school_name": SAMPLE_SCHOOL_NAME,
+        "ally_code": SAMPLE_ALLY_CODE,
+        "register_url": _build_register_url(SAMPLE_ALLY_CODE),
+        "unsubscribe_url": _build_unsubscribe_url(SAMPLE_UNSUBSCRIBE_EMAIL),
+    }
+
+
+def preview_templates() -> int:
+    """Render the Season 2 first outreach with sample data and print it."""
+    values = _sample_values()
+    try:
+        rendered = render_first_outreach(
+            school_name=values["school_name"],
+            register_url=values["register_url"],
+            ally_code=values["ally_code"],
+            unsubscribe_url=values["unsubscribe_url"],
+        )
+        attachments = first_outreach_attachments()
+    except (TemplateError, MissingAttachmentError) as e:
+        print(f"[github-mailer] preview failed: {e}", file=sys.stderr)
+        return 1
+
+    print("=== Season 2 first outreach: subject ===")
+    print(rendered["subject"])
+    print()
+    print("=== Season 2 first outreach: plain text ===")
+    sys.stdout.write(rendered["text_body"])
+    if not rendered["text_body"].endswith("\n"):
+        print()
+    print()
+    print("=== Season 2 first outreach: HTML ===")
+    sys.stdout.write(rendered["html_body"])
+    if not rendered["html_body"].endswith("\n"):
+        print()
+    print()
+    print("=== Required attachments ===")
+    for name in attachments:
+        print(f"- assets/{name}")
+    return 0
+
+
+def validate_templates() -> int:
+    """Validate Season 2 templates, escaping, placeholders, and assets."""
+    errors = []
+
+    subject_tpl = text_tpl = html_tpl = None
+    try:
+        subject_tpl = _read_template("first_outreach_subject.txt").strip()
+        text_tpl = _read_template("first_outreach.txt")
+        html_tpl = _read_template("first_outreach.html")
+    except TemplateError as e:
+        errors.append(str(e))
+
+    sources = {
+        "first_outreach_subject.txt": subject_tpl,
+        "first_outreach.txt": text_tpl,
+        "first_outreach.html": html_tpl,
+    }
+
+    if subject_tpl is not None:
+        if not subject_tpl:
+            errors.append("first_outreach_subject.txt is empty")
+        if "\n" in subject_tpl or "\r" in subject_tpl:
+            errors.append("first_outreach_subject.txt must be a single line")
+        if _SUBJECT_PREFIX_RE.match(subject_tpl):
+            errors.append("first_outreach_subject.txt must not include a 'Subject:' prefix")
+        if subject_tpl.lower().startswith("re:"):
+            errors.append("first_outreach_subject.txt must not start with 'Re:'")
+
+    for label in ("first_outreach.txt", "first_outreach.html"):
+        source = sources.get(label)
+        if source is None:
+            continue
+        if any(_SUBJECT_PREFIX_RE.match(line) for line in source.splitlines()):
+            errors.append(f"{label} must not contain a Subject: line")
+        for key in REQUIRED_PLACEHOLDERS:
+            if "{" + key + "}" not in source:
+                errors.append(f"{label} is missing placeholder {{{key}}}")
+
+    for label, source in sources.items():
+        if source is None:
+            continue
+        for description, pattern in FORBIDDEN_SEASON1_PATTERNS:
+            if pattern.search(source):
+                errors.append(
+                    f"{label} contains forbidden Season 1 pattern ({description}): "
+                    f"{pattern.pattern!r}"
+                )
+
+    values = _sample_values()
+    if text_tpl is not None and html_tpl is not None and subject_tpl is not None:
+        try:
+            rendered = render_first_outreach(
+                school_name=values["school_name"],
+                register_url=values["register_url"],
+                ally_code=values["ally_code"],
+                unsubscribe_url=values["unsubscribe_url"],
+            )
+            if rendered["subject"] != subject_tpl:
+                errors.append("rendered subject does not match first_outreach_subject.txt")
+            if SAMPLE_SCHOOL_NAME not in rendered["text_body"]:
+                errors.append("plain text did not preserve the sample school name verbatim")
+            if SAMPLE_SCHOOL_NAME in rendered["html_body"]:
+                errors.append("HTML contains unescaped sample school name")
+            if "St. Mary&#x27;s &amp; St. Joseph&#x27;s School" not in rendered["html_body"]:
+                errors.append("HTML did not escape '&' and apostrophe in school name")
+            for token in _UNRESOLVED_TOKEN_RE.findall(rendered["text_body"]):
+                errors.append(f"unresolved token in rendered plain text: {token}")
+            for token in _UNRESOLVED_TOKEN_RE.findall(rendered["html_body"]):
+                errors.append(f"unresolved token in rendered HTML: {token}")
+
+            special_values = dict(values)
+            special_values["school_name"] = 'A & B <C> "D" \'E\''
+            special_html = render_html(html_tpl, special_values, "HTML escaping test")
+            expected_escaped = "A &amp; B &lt;C&gt; &quot;D&quot; &#x27;E&#x27;"
+            if expected_escaped not in special_html:
+                errors.append("HTML escaping did not escape &, <, >, \", and '")
+            for raw in ('A & B', "<C>", '"D"', "'E'"):
+                if raw in special_html:
+                    errors.append(f"HTML escaping left raw value in output: {raw!r}")
+
+            attr_values = dict(values)
+            attr_values["register_url"] = 'https://example.test/r?q="a&b'
+            attr_values["unsubscribe_url"] = 'https://example.test/u?q="c&d'
+            attr_values["ally_code"] = 'A&B"C'
+            attr_html = render_html(html_tpl, attr_values, "HTML attribute escaping test")
+            for raw in ('q="a', 'q="c', 'A&B"C'):
+                if raw in attr_html:
+                    errors.append(f"HTML attribute escaping left raw value: {raw!r}")
+            if 'q=&quot;a&amp;b' not in attr_html:
+                errors.append("HTML attribute escaping did not escape register_url")
+            if 'q=&quot;c&amp;d' not in attr_html:
+                errors.append("HTML attribute escaping did not escape unsubscribe_url")
+        except TemplateError as e:
+            errors.append(str(e))
+
+    try:
+        names = first_outreach_attachments()
+        if "GanitVeer_Allies_Institutions.pdf" in names:
+            errors.append("Allies PDF must not be in the default attachment manifest")
+        for path in _resolve_attachment_paths(names):
+            if not path.is_file():
+                errors.append(f"required attachment missing: {path}")
+    except (TemplateError, MissingAttachmentError) as e:
+        errors.append(str(e))
+
+    for asset_name in (
+        PARENT_BROCHURE_ASSETS["jpg"],
+        PARENT_BROCHURE_ASSETS["pdf"],
+        SAMPLE_SKILL_REPORT_ASSET,
+        "GanitVeer_Allies_Institutions.pdf",
+    ):
+        path = ASSETS_DIR / asset_name
+        if not path.is_file():
+            errors.append(f"expected Season 2 asset missing: {path}")
+
+    if errors:
+        for error in errors:
+            print(f"[github-mailer] VALIDATION ERROR: {error}", file=sys.stderr)
+        print(f"[github-mailer] validation FAILED with {len(errors)} error(s)",
+              file=sys.stderr)
+        return 1
+    print("[github-mailer] validation OK: Season 2 templates, escaping, "
+          "placeholders, and required attachments are valid")
+    return 0
+
+
+# ===========================================================================
+# Main mailer
 # ===========================================================================
 
 def _smtp_config(domain: dict):
@@ -309,6 +564,17 @@ def _send_batch(base, headers, batch, domain, did_smtp):
     domain_id = domain["id"]
     sent = 0
     failed = 0
+
+    # Resolve required attachments up front. If any required asset is missing,
+    # skip the batch without sending (and without marking schools failed, so
+    # they are retried once the asset is restored).
+    try:
+        attachment_paths = _resolve_attachment_paths(first_outreach_attachments())
+    except (TemplateError, MissingAttachmentError) as e:
+        print(f"[github-mailer] ERROR: {e} - skipping {len(batch)} school(s); "
+              "no emails sent")
+        return sent, failed, did_smtp
+
     for school in batch:
         school_id = school.get("id")
         to_email = (school.get("email") or "").strip().split(",")[0].strip()
@@ -328,6 +594,19 @@ def _send_batch(base, headers, batch, domain, did_smtp):
                   "skipping this run")
             continue
         register_url = _build_register_url(ally_code)
+        unsubscribe_url = _build_unsubscribe_url(to_email)
+
+        try:
+            template = render_first_outreach(
+                school_name=school_name,
+                register_url=register_url,
+                ally_code=ally_code,
+                unsubscribe_url=unsubscribe_url,
+            )
+        except TemplateError as e:
+            print(f"[github-mailer] school {school_id}: template render failed - "
+                  f"skipping: {e}")
+            continue
 
         if did_smtp:
             # Non-uniform delay between sends - reduces server load
@@ -346,19 +625,23 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             print(f"[github-mailer] sleeping {delay:.1f}s before next send")
             time.sleep(delay)
 
-        template = get_random_template(school_name, to_email,
-                                       register_url=register_url,
-                                       ally_code=ally_code)
         try:
             send_smtp(smtp, from_email, from_name, to_email,
-                      template["subject"], template["body"])
+                      template["subject"], template["text_body"],
+                      html_body=template["html_body"],
+                      attachment_paths=attachment_paths)
+        except MissingAttachmentError as e:
+            print(f"[github-mailer] school {school_id}: skipping - {e}")
+            did_smtp = True
+            continue
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): send FAILED: {err}")
             _mark_failed(base, headers, school_id, err)
             failed += 1
         else:
-            print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): sent")
+            print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): "
+                  f"sent (template={template['template_id']})")
             _mark_sent(base, headers, school_id, domain_id, template["subject"])
             sent += 1
         did_smtp = True
@@ -467,6 +750,30 @@ def _run_all_domains(base, headers) -> int:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="GanitVeer Season 2 school mailer (or offline preview/validation)"
+    )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Render the Season 2 first outreach (text + HTML) with sample data; no network/SMTP",
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Validate templates, escaping, placeholders and required attachments; no network/SMTP",
+    )
+    args = parser.parse_args()
+
+    if args.validate:
+        rc = validate_templates()
+        if rc != 0:
+            return rc
+    if args.preview:
+        return preview_templates()
+    if args.validate:
+        return 0
+
     api_url = _require_env("RAILWAY_API_URL").rstrip("/")
     cron_secret = _require_env("CRON_SECRET")
     headers = {"X-Cron-Secret": cron_secret}
