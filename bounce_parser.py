@@ -3,9 +3,11 @@
 GanitVeer Zoho Mail Bounce Parser
 
 Sweeps the nine GanitVeer Zoho Mail mailboxes for bounce / delivery-failure
-notifications, extracts the address that actually failed, and reports it to the
-Railway mailer DB via POST /api/gv-mailer/cron/mark-bounced so the mailer never
-retries a dead address.
+notifications, extracts the address that actually failed, classifies the bounce
+as hard (5xx / unparseable) or soft (4xx temporary) from the SMTP status code in
+the bounce body, and reports it to the Railway mailer DB via
+POST /api/gv-mailer/cron/mark-bounced. Hard bounces are terminal; soft bounces
+are retried by the mailer after a configurable number of days.
 
 Flow per account:
   1. Read the mailbox's persisted high-water mark from
@@ -220,6 +222,96 @@ EXTRA_PATTERNS = [
 GENERAL_EMAIL_RE = re.compile(r"([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})")
 SMTP_FAILURE_CODES = ("550", "551", "552", "553", "421")
 
+# -- Bounce classification (hard vs soft) ------------------------------------
+#
+# RFC 3463 enhanced status codes ("5.1.1", "4.4.2") and classic 3-digit SMTP
+# reply codes ("550", "421") both share the same first digit rule: 4xx = a
+# temporary failure (soft bounce -> retry later), 5xx = a permanent failure
+# (hard bounce -> terminal). We prefer the enhanced code when present, then the
+# first 3-digit code in a diagnostic-looking line, then any line. Anything we
+# cannot parse defaults to 'hard' so a permanent failure is never retried.
+MAX_BOUNCE_REASON_LENGTH = 500
+
+ENHANCED_STATUS_RE = re.compile(r"(?<![\d.])([45])\.(\d{1,3})\.(\d{1,3})(?![\d.])")
+SMTP_STATUS_CODE_RE = re.compile(r"(?<![\d.])([45]\d{2})(?![\d.])")
+_BOUNCE_HINT_WORDS = (
+    "smtp", "status", "diagnostic", "error", "fail", "reject", "unavailable",
+    "temporary", "permanent", "delivery", "deliver", "deferred", "host",
+    "remote", "mailbox", "recipient", "does not exist", "unknown", "blocked",
+    "timed out", "timeout", "quota", "spam", "policy",
+)
+
+
+def extract_smtp_status_code(content: str):
+    """Best-effort SMTP status code from a bounce body (e.g. '5.1.1', '550').
+
+    Prefers an RFC 3463 enhanced code, then a 3-digit code on a line that looks
+    like SMTP/delivery diagnostics, then any 3-digit 4xx/5xx code. Returns None
+    when nothing parseable is present."""
+    if not content:
+        return None
+    enhanced = ENHANCED_STATUS_RE.search(content)
+    if enhanced:
+        return enhanced.group(0)
+    lines = content.splitlines()
+    for line in lines:
+        lowered = line.lower()
+        if any(word in lowered for word in _BOUNCE_HINT_WORDS):
+            match = SMTP_STATUS_CODE_RE.search(line)
+            if match:
+                return match.group(1)
+    for line in lines:
+        lowered = line.lower()
+        # Skip obvious header/date lines so years/IDs are not read as codes.
+        if lowered.startswith(("date:", "message-id:", "received:", "boundary=")):
+            continue
+        match = SMTP_STATUS_CODE_RE.search(line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def _reason_for_code(content: str, code: str) -> str:
+    for line in content.splitlines():
+        if code in line:
+            line = re.sub(r"\s+", " ", line).strip()
+            if line:
+                return line[:MAX_BOUNCE_REASON_LENGTH]
+    return ""
+
+
+def classify_bounce(content: str) -> dict:
+    """Classify one bounce body as {'bounce_type': 'soft'|'hard', 'bounce_reason': str}.
+
+    A 4xx enhanced/SMTP status is a soft (temporary) bounce; 5xx is hard. An
+    unparseable body defaults to hard. The reason is the diagnostic line that
+    carried the code (or the first non-empty line when no code was parsed),
+    whitespace-collapsed and capped at MAX_BOUNCE_REASON_LENGTH."""
+    if not (content or "").strip():
+        return {"bounce_type": "hard", "bounce_reason": ""}
+    code = extract_smtp_status_code(content)
+    if code:
+        bounce_type = "soft" if code.startswith("4") else "hard"
+        reason = _reason_for_code(content, code)
+        if not reason:
+            # Enhanced code may be normalised across lines; fall back to the
+            # first line that carries the 3-digit prefix, then first non-empty.
+            three = code.split(".")[0]
+            reason = _reason_for_code(content, three)
+    else:
+        bounce_type = "hard"
+        reason = ""
+    if not reason:
+        for line in content.splitlines():
+            cleaned = re.sub(r"\s+", " ", line).strip()
+            if cleaned:
+                reason = cleaned
+                break
+    return {
+        "bounce_type": bounce_type,
+        "bounce_reason": reason[:MAX_BOUNCE_REASON_LENGTH],
+    }
+
 # -- DB target, filled in by _load_db_config() -------------------------------
 
 _BASE_URL = ""      # {RAILWAY_API_URL}/api/gv-mailer
@@ -381,7 +473,8 @@ def extract_failed_addresses(content: str):
 # DB: mark one address bounced + per-mailbox sweep cursors
 # ===========================================================================
 
-def _mark_bounced(email: str) -> str:
+def _mark_bounced(email: str, bounce_type: str = "hard",
+                  bounce_reason: str = "") -> str:
     """'marked', 'not_in_db' (school absent), 'skipped' (not deployed / no config) or 'failed'. Never raises."""
     if not _BASE_URL or not _CRON_SECRET:
         return "skipped"
@@ -389,7 +482,11 @@ def _mark_bounced(email: str) -> str:
         resp = requests.post(
             f"{_BASE_URL}/cron/mark-bounced",
             headers={"X-Cron-Secret": _CRON_SECRET, "Content-Type": "application/json"},
-            json={"email": email},
+            json={
+                "email": email,
+                "bounce_type": "soft" if bounce_type == "soft" else "hard",
+                "bounce_reason": bounce_reason or "",
+            },
             timeout=HTTP_TIMEOUT,
         )
     except Exception as e:
@@ -514,6 +611,9 @@ def main() -> int:
     per_account = []
     errors = []
     all_addresses = set()
+    # address -> {'bounce_type', 'bounce_reason'}; if one address appears in
+    # several bounces, a hard classification wins over a soft one.
+    address_bounce_info = {}
     auth_failures = 0
     pending_cursor_updates = []
 
@@ -591,6 +691,17 @@ def main() -> int:
                     if addresses:
                         stats["bounce_messages"] += 1
                         stats["addresses"] |= addresses
+                        info = classify_bounce(content)
+                        for address in addresses:
+                            existing = address_bounce_info.get(address)
+                            if (
+                                existing is None
+                                or (
+                                    existing["bounce_type"] != "hard"
+                                    and info["bounce_type"] == "hard"
+                                )
+                            ):
+                                address_bounce_info[address] = info
                 except Exception as e:
                     mailbox_ok = False
                     errors.append(f"{label}: message {message_id}: {e}")
@@ -619,9 +730,21 @@ def main() -> int:
     # -- report every unique failed address to the DB ------------------------
     marked = not_in_db = skipped = failed_marks = 0
     if all_addresses:
-        print(f"\nMarking {len(all_addresses)} unique address(es) as bounced...")
+        soft_count = sum(
+            1 for addr in all_addresses
+            if address_bounce_info.get(addr, {}).get("bounce_type") == "soft"
+        )
+        print(f"\nMarking {len(all_addresses)} unique address(es) as bounced "
+              f"({soft_count} soft, {len(all_addresses) - soft_count} hard)...")
         for address in sorted(all_addresses):
-            result = _mark_bounced(address)
+            info = address_bounce_info.get(address) or {
+                "bounce_type": "hard", "bounce_reason": ""
+            }
+            result = _mark_bounced(
+                address,
+                bounce_type=info["bounce_type"],
+                bounce_reason=info["bounce_reason"],
+            )
             if result == "marked":
                 marked += 1
             elif result == "not_in_db":
