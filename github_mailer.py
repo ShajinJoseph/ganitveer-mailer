@@ -932,6 +932,7 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             _mark_sent(
                 base, headers, school_id, domain_id, template["subject"],
                 message_id=message_id,
+                template_id=template["template_id"],
             )
             sent += 1
         did_smtp = True
@@ -1123,7 +1124,10 @@ def main() -> int:
     return _run_all_domains(base, headers)
 
 
-def _mark_sent(base, headers, school_id, domain_id, subject, message_id=None) -> None:
+def _mark_sent(
+    base, headers, school_id, domain_id, subject, message_id=None,
+    template_id=None,
+) -> None:
     payload = {
         "school_id": school_id,
         "domain_id": domain_id,
@@ -1131,6 +1135,8 @@ def _mark_sent(base, headers, school_id, domain_id, subject, message_id=None) ->
     }
     if message_id:
         payload["message_id"] = message_id
+    if template_id:
+        payload["template_id"] = template_id
     try:
         r = requests.post(
             f"{base}/cron/mark-sent", headers=headers, timeout=HTTP_TIMEOUT,
