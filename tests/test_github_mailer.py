@@ -367,6 +367,101 @@ class MessageIdPersistenceTests(unittest.TestCase):
         )
 
 
+class ShardOverflowRequestTests(unittest.TestCase):
+    def test_fetch_pending_sends_overflow_only_when_requested(self):
+        with mock.patch.object(
+            github_mailer.requests,
+            "get",
+            return_value=_FakeResponse([]),
+        ) as get:
+            github_mailer._fetch_pending(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                limit=10,
+                shard=3,
+                shard_count=9,
+            )
+        self.assertEqual(
+            get.call_args.kwargs["params"],
+            {"limit": 10, "shard": 3, "shard_count": 9},
+        )
+
+        with mock.patch.object(
+            github_mailer.requests,
+            "get",
+            return_value=_FakeResponse([]),
+        ) as get:
+            github_mailer._fetch_pending(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                limit=10,
+                shard=3,
+                shard_count=9,
+                overflow=True,
+            )
+        self.assertEqual(
+            get.call_args.kwargs["params"],
+            {
+                "limit": 10,
+                "shard": 3,
+                "shard_count": 9,
+                "overflow": "true",
+            },
+        )
+
+    def test_single_domain_run_requests_overflow_with_shard(self):
+        pending_school = {
+            "id": 42,
+            "email": "school@example.test",
+            "school_name": "Example School",
+            "city": "Bengaluru",
+        }
+
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/domain-by-name"):
+                return _FakeResponse(ACTIVE_DOMAIN)
+            if url.endswith("/cron/pending-schools"):
+                return _FakeResponse([pending_school])
+            raise AssertionError(f"unexpected GET {url}")
+
+        env = {
+            "MAILER_DOMAIN": "mail.example.test",
+            "MAILER_SHARD": "3",
+            "MAILER_SHARD_COUNT": "9",
+            "MAX_PER_RUN": "100",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    github_mailer.requests, "get", side_effect=fake_get
+                ) as mock_get, \
+                mock.patch.object(
+                    github_mailer, "_send_batch", return_value=(1, 0, True)
+                ) as mock_send_batch:
+            rc = github_mailer._run_single_domain(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                "mail.example.test",
+            )
+
+        self.assertEqual(rc, 0)
+        pending_calls = [
+            c for c in mock_get.call_args_list
+            if c.args[0].endswith("/cron/pending-schools")
+        ]
+        self.assertEqual(len(pending_calls), 1)
+        self.assertEqual(
+            pending_calls[0].kwargs["params"],
+            {
+                "limit": 97,
+                "shard": 3,
+                "shard_count": 9,
+                "overflow": "true",
+            },
+        )
+        mock_send_batch.assert_called_once()
+        self.assertEqual(mock_send_batch.call_args.args[2], [pending_school])
+
+
 class ListUnsubscribeHeaderTests(unittest.TestCase):
     def test_first_touch_send_carries_rfc8058_list_unsubscribe_headers(self):
         school = {

@@ -722,13 +722,16 @@ def _smtp_config(domain: dict):
     return smtp, from_email, from_name
 
 
-def _fetch_pending(base, headers, limit=None, shard=None, shard_count=None):
+def _fetch_pending(base, headers, limit=None, shard=None, shard_count=None,
+                   overflow=False):
     params = {}
     if limit:
         params["limit"] = limit
     if shard is not None and shard_count is not None:
         params["shard"] = shard
         params["shard_count"] = shard_count
+        if overflow:
+            params["overflow"] = "true"
     resp = requests.get(f"{base}/cron/pending-schools", headers=headers,
                         params=params or None, timeout=HTTP_TIMEOUT)
     resp.raise_for_status()
@@ -869,8 +872,11 @@ def _run_single_domain(base, headers, domain_name) -> int:
         print(f"[github-mailer] domain {domain_name} at daily cap ({today_sends}/{daily_cap}) - nothing to do")
         return 0
 
-    # Deterministic partition: this job only takes schools where
-    # (id % shard_count) == shard, so parallel domain jobs never overlap.
+    # Advisory partition: this job prefers schools where
+    # (id % shard_count) == shard, but falls back to other shards if its own
+    # shard is empty or short of the per-run limit. The backend claims the
+    # returned rows atomically, so parallel domain jobs still never overlap and
+    # a disabled/capped domain cannot permanently strand its shard.
     shard_raw = _env("MAILER_SHARD")
     shard_count_raw = _env("MAILER_SHARD_COUNT")
     shard = int(shard_raw) if shard_raw else None
@@ -878,7 +884,8 @@ def _run_single_domain(base, headers, domain_name) -> int:
 
     try:
         pending = _fetch_pending(base, headers, limit=limit,
-                                 shard=shard, shard_count=shard_count)
+                                 shard=shard, shard_count=shard_count,
+                                 overflow=True)
     except Exception as e:
         print(f"[github-mailer] FATAL: could not fetch pending schools: {e}")
         return 1
@@ -886,7 +893,7 @@ def _run_single_domain(base, headers, domain_name) -> int:
         print("[github-mailer] No pending schools. Nothing to do.")
         return 0
 
-    shard_note = f", shard {shard}/{shard_count}" if shard is not None and shard_count else ""
+    shard_note = f", shard {shard}/{shard_count} (overflow allowed)" if shard is not None and shard_count else ""
     print(f"[github-mailer] domain {domain_name}: sending {len(pending)} "
           f"(remaining cap {remaining}, per-run cap {max_per_run}{shard_note}).")
     sent, failed, _ = _send_batch(base, headers, pending, domain, did_smtp=False)
