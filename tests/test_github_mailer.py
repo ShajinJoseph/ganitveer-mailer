@@ -335,6 +335,8 @@ class MessageIdPersistenceTests(unittest.TestCase):
             "template_id": "s2_first_text_html",
         }
         with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=True
+        ), mock.patch.object(
             github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
         ), mock.patch.object(
             github_mailer, "_resolve_attachment_paths", return_value=[]
@@ -563,6 +565,8 @@ class ListUnsubscribeHeaderTests(unittest.TestCase):
                 captured["sendmail"] = (from_email, to_addrs, raw)
 
         with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=True
+        ), mock.patch.object(
             github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
         ), mock.patch.object(
             github_mailer, "_resolve_attachment_paths", return_value=[]
@@ -593,6 +597,151 @@ class ListUnsubscribeHeaderTests(unittest.TestCase):
         self.assertEqual(
             parsed["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click"
         )
+
+
+class PauseKillSwitchTests(unittest.TestCase):
+    def _school(self, sid, email):
+        return {
+            "id": sid,
+            "email": email,
+            "school_name": f"School {sid}",
+            "city": "Bengaluru",
+        }
+
+    def test_get_mailer_enabled_parses_status_and_fails_closed(self):
+        with mock.patch.object(
+            github_mailer.requests, "get",
+            return_value=_FakeResponse({"mailer_enabled": True}),
+        ):
+            self.assertTrue(github_mailer._get_mailer_enabled(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+            ))
+        with mock.patch.object(
+            github_mailer.requests, "get",
+            return_value=_FakeResponse({"mailer_enabled": False}),
+        ):
+            self.assertFalse(github_mailer._get_mailer_enabled(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+            ))
+        with mock.patch.object(
+            github_mailer.requests, "get",
+            return_value=_FakeResponse({"unexpected": True}),
+        ):
+            self.assertFalse(github_mailer._get_mailer_enabled(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+            ))
+        with mock.patch.object(
+            github_mailer.requests, "get",
+            side_effect=RuntimeError("backend unreachable"),
+        ):
+            self.assertFalse(github_mailer._get_mailer_enabled(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+            ))
+
+    def test_send_batch_aborts_before_first_send_when_paused(self):
+        schools = [self._school(1, "a@example.test"),
+                   self._school(2, "b@example.test")]
+        with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=False
+        ), mock.patch.object(
+            github_mailer, "_release_claims", return_value=2
+        ) as release, mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "send_smtp"
+        ) as send_smtp, mock.patch.object(
+            github_mailer, "_mark_sent"
+        ) as mark_sent, mock.patch.object(
+            github_mailer, "_mark_failed"
+        ) as mark_failed:
+            with self.assertRaises(github_mailer.MailerPaused) as ctx:
+                github_mailer._send_batch(
+                    "https://railway.example.test/api/gv-mailer",
+                    {"X-Cron-Secret": "secret"},
+                    schools, ACTIVE_DOMAIN, False,
+                )
+        exc = ctx.exception
+        self.assertEqual((exc.sent, exc.failed, exc.released, exc.remaining),
+                         (0, 0, 2, 2))
+        send_smtp.assert_not_called()
+        mark_sent.assert_not_called()
+        mark_failed.assert_not_called()
+        self.assertEqual(release.call_args.args[2], [1, 2])
+
+    def test_send_batch_aborts_after_sleep_before_second_send(self):
+        schools = [self._school(1, "a@example.test"),
+                   self._school(2, "b@example.test")]
+        template = {
+            "subject": "Hello",
+            "text_body": "plain",
+            "html_body": "<p>html</p>",
+            "template_id": "s2_first_text_html",
+        }
+        # Top of iter 1 (True), top of iter 2 (True), post-sleep (False).
+        with mock.patch.object(
+            github_mailer, "_get_mailer_enabled",
+            side_effect=[True, True, False],
+        ), mock.patch.object(
+            github_mailer, "_release_claims", return_value=1
+        ) as release, mock.patch.object(
+            github_mailer, "_inter_send_delay", return_value=0.1
+        ), mock.patch.object(
+            github_mailer.time, "sleep"
+        ) as sleep, mock.patch.object(
+            github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
+        ), mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "render_first_outreach", return_value=template
+        ), mock.patch.object(
+            github_mailer, "send_smtp", return_value="<m1@example.test>"
+        ) as send_smtp, mock.patch.object(
+            github_mailer, "_mark_sent"
+        ) as mark_sent:
+            with self.assertRaises(github_mailer.MailerPaused) as ctx:
+                github_mailer._send_batch(
+                    "https://railway.example.test/api/gv-mailer",
+                    {"X-Cron-Secret": "secret"},
+                    schools, ACTIVE_DOMAIN, False,
+                )
+        exc = ctx.exception
+        self.assertEqual((exc.sent, exc.failed, exc.released, exc.remaining),
+                         (1, 0, 1, 1))
+        self.assertEqual(send_smtp.call_count, 1)
+        self.assertEqual(mark_sent.call_count, 1)
+        sleep.assert_called_once()
+        self.assertEqual(release.call_args.args[2], [2])
+
+    def test_single_domain_run_returns_clean_zero_on_pause(self):
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/domain-by-name"):
+                return _FakeResponse(ACTIVE_DOMAIN)
+            if url.endswith("/cron/pending-schools"):
+                return _FakeResponse([self._school(1, "a@example.test")])
+            raise AssertionError(f"unexpected GET {url}")
+
+        env = {"MAILER_DOMAIN": "mail.example.test", "MAX_PER_RUN": "100"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(
+                    github_mailer.requests, "get", side_effect=fake_get
+                ), mock.patch.object(
+                    github_mailer, "_send_batch",
+                    side_effect=github_mailer.MailerPaused(sent=0, failed=0,
+                                                           released=1),
+                ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                rc = github_mailer._run_single_domain(
+                    "https://railway.example.test/api/gv-mailer",
+                    {"X-Cron-Secret": "secret"},
+                    "mail.example.test",
+                )
+        self.assertEqual(rc, 0)
+        self.assertIn("paused", output.getvalue().lower())
 
 
 if __name__ == "__main__":

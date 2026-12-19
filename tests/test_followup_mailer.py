@@ -172,6 +172,8 @@ class FollowupRunTests(unittest.TestCase):
 
         def fake_get(url, **kwargs):
             get_calls.append((url, kwargs))
+            if url.endswith("/cron/status"):
+                return _FakeResponse({"mailer_enabled": True})
             if url.endswith("/cron/active-domain"):
                 return _FakeResponse(active_domain)
             if url.endswith("/cron/pending-followups"):
@@ -335,6 +337,8 @@ class FollowupRunTests(unittest.TestCase):
             raise AssertionError(f"unexpected POST {url}")
 
         def fake_get(url, **kwargs):
+            if url.endswith("/cron/status"):
+                return _FakeResponse({"mailer_enabled": True})
             if url.endswith("/cron/active-domain"):
                 return _FakeResponse(ACTIVE_DOMAIN)
             if url.endswith("/cron/pending-followups"):
@@ -403,6 +407,8 @@ class FollowupRunTests(unittest.TestCase):
                 captured["sendmail"] = (from_email, to_addrs, raw)
 
         with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=True
+        ), mock.patch.object(
             github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
         ), mock.patch.object(
             github_mailer, "_resolve_attachment_paths", return_value=[]
@@ -444,6 +450,63 @@ class FollowupRunTests(unittest.TestCase):
         self.assertEqual(pending_gets, [])
         result["send_smtp"].assert_not_called()
         self.assertEqual(result["post_calls"], [])
+
+
+class FollowupPauseKillSwitchTests(unittest.TestCase):
+    def test_followup_batch_aborts_and_releases_claims_when_paused(self):
+        school2 = dict(PENDING_SCHOOL, id=43,
+                       email="two@school.example.test")
+        with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=False
+        ), mock.patch.object(
+            followup_mailer, "_release_followup_claims", return_value=2
+        ) as release, mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "send_smtp"
+        ) as send_smtp, mock.patch.object(
+            followup_mailer, "_mark_followup_sent"
+        ) as mark_sent, mock.patch.object(
+            followup_mailer, "_mark_followup_failed"
+        ) as mark_failed:
+            with self.assertRaises(github_mailer.MailerPaused) as ctx:
+                followup_mailer._send_followup_batch(
+                    "https://railway.example.test/api/gv-mailer",
+                    {"X-Cron-Secret": "secret"},
+                    [PENDING_SCHOOL, school2], ACTIVE_DOMAIN, False,
+                )
+        exc = ctx.exception
+        self.assertEqual((exc.sent, exc.failed, exc.released, exc.remaining),
+                         (0, 0, 2, 2))
+        send_smtp.assert_not_called()
+        mark_sent.assert_not_called()
+        mark_failed.assert_not_called()
+        self.assertEqual(release.call_args.args[2], [42, 43])
+
+    def test_followup_run_stops_cleanly_on_pause(self):
+        def fake_get(url, **kwargs):
+            if url.endswith("/cron/active-domain"):
+                return _FakeResponse(ACTIVE_DOMAIN)
+            if url.endswith("/cron/pending-followups"):
+                return _FakeResponse([PENDING_SCHOOL])
+            raise AssertionError(f"unexpected GET {url}")
+
+        with mock.patch.dict(
+            os.environ, {"MAX_PER_RUN": "1"}, clear=True
+        ), mock.patch.object(
+            followup_mailer.requests, "get", side_effect=fake_get
+        ), mock.patch.object(
+            followup_mailer, "_send_followup_batch",
+            side_effect=github_mailer.MailerPaused(sent=0, failed=0, released=1),
+        ):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                rc = followup_mailer.run_followups(
+                    "https://railway.example.test/api/gv-mailer",
+                    {"X-Cron-Secret": "secret"},
+                )
+        self.assertEqual(rc, 0)
+        self.assertIn("paused", output.getvalue().lower())
 
 
 if __name__ == "__main__":
