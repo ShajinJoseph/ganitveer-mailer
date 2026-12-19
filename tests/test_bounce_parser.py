@@ -290,5 +290,118 @@ class BounceSweepMainTests(unittest.TestCase):
         self.assertEqual([p["mailbox"] for p in cursor_posts], ["good@example.test"])
 
 
+class BounceClassificationTests(unittest.TestCase):
+    def test_classify_soft_and_hard_from_smtp_codes(self):
+        soft = bounce_parser.classify_bounce(
+            "Diagnostic-Code: smtp; 421 4.4.2 Connection timed out, try later"
+        )
+        self.assertEqual(soft["bounce_type"], "soft")
+        self.assertIn("421", soft["bounce_reason"])
+        self.assertIn("timed out", soft["bounce_reason"])
+
+        hard = bounce_parser.classify_bounce(
+            "550 5.1.1 The email account that you tried to reach does not exist."
+        )
+        self.assertEqual(hard["bounce_type"], "hard")
+        self.assertIn("550", hard["bounce_reason"])
+
+        enhanced_only = bounce_parser.classify_bounce("Status: 4.7.1 Try again later")
+        self.assertEqual(enhanced_only["bounce_type"], "soft")
+
+    def test_unparseable_bounce_defaults_to_hard(self):
+        info = bounce_parser.classify_bounce(
+            "Delivery failed permanently for reasons unknown"
+        )
+        self.assertEqual(info["bounce_type"], "hard")
+        self.assertEqual(info["bounce_reason"],
+                         "Delivery failed permanently for reasons unknown")
+        self.assertEqual(bounce_parser.classify_bounce(""),
+                         {"bounce_type": "hard", "bounce_reason": ""})
+
+    def test_reason_is_whitespace_collapsed_and_capped(self):
+        info = bounce_parser.classify_bounce("451  4.3.0   " + "x" * 900)
+        self.assertEqual(info["bounce_type"], "soft")
+        self.assertLessEqual(len(info["bounce_reason"]),
+                             bounce_parser.MAX_BOUNCE_REASON_LENGTH)
+        self.assertNotIn("  ", info["bounce_reason"])
+
+    def test_mark_bounced_posts_classification_fields(self):
+        with mock.patch.object(bounce_parser, "_BASE_URL",
+                               "https://railway.example.test/api/gv-mailer"), \
+                mock.patch.object(bounce_parser, "_CRON_SECRET", "cron-secret"), \
+                mock.patch.object(
+                    bounce_parser.requests, "post",
+                    return_value=FakeResponse(status_code=200, payload={"status": "bounced"}),
+                ) as post:
+            result = bounce_parser._mark_bounced(
+                "dead@school.edu.in", bounce_type="soft",
+                bounce_reason="421 timeout",
+            )
+        self.assertEqual(result, "marked")
+        self.assertEqual(post.call_args.kwargs["json"], {
+            "email": "dead@school.edu.in",
+            "bounce_type": "soft",
+            "bounce_reason": "421 timeout",
+        })
+
+    def test_main_sends_soft_classification_and_hard_wins_on_conflict(self):
+        now = datetime.now(timezone.utc)
+        account = {
+            "label": "one", "mailbox": "one@example.test",
+            "client_id": "C", "client_secret": "S", "refresh_token": "R",
+        }
+
+        def fake_get(url, **kwargs):
+            return FakeResponse(payload=[])
+
+        def fake_post(url, **kwargs):
+            return FakeResponse(payload={"status": "bounced"})
+
+        def fake_search(token, account_id, base, search_key, received_since=None):
+            if search_key.startswith("subject:mailer-daemon"):
+                return [
+                    {"messageId": "m-soft", "folderId": "f",
+                     "receivedTime": _ms(now - timedelta(hours=2))},
+                    {"messageId": "m-hard", "folderId": "f",
+                     "receivedTime": _ms(now - timedelta(hours=1))},
+                ]
+            return []
+
+        def fake_content(token, account_id, message_id, folder_id, base):
+            if message_id == "m-soft":
+                return ("421 4.4.2 temporary failure\n"
+                        "Final-Recipient: rfc822;temp@school.edu.in")
+            return ("550 5.1.1 user unknown\n"
+                    "Final-Recipient: rfc822;temp@school.edu.in")
+
+        env = {
+            "RAILWAY_API_URL": "https://railway.example.test",
+            "CRON_SECRET": "cron-secret",
+            "BOUNCE_LOOKBACK_DAYS": "7",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(bounce_parser, "ACCOUNTS", [account]), \
+                mock.patch.object(bounce_parser.requests, "get", side_effect=fake_get), \
+                mock.patch.object(bounce_parser.requests, "post", side_effect=fake_post) as post, \
+                mock.patch.object(bounce_parser, "_refresh_access_token",
+                                  side_effect=lambda acct: "tok"), \
+                mock.patch.object(bounce_parser, "_get_account_id",
+                                  side_effect=lambda tok: ("acct", "https://mail.zoho.in")), \
+                mock.patch.object(bounce_parser, "_search_messages",
+                                  side_effect=fake_search), \
+                mock.patch.object(bounce_parser, "_get_message_content",
+                                  side_effect=fake_content):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = bounce_parser.main()
+        self.assertEqual(rc, 0)
+        marked = [
+            c.kwargs["json"] for c in post.call_args_list
+            if c.args[0].endswith("/cron/mark-bounced")
+        ]
+        self.assertEqual(len(marked), 1)
+        self.assertEqual(marked[0]["email"], "temp@school.edu.in")
+        self.assertEqual(marked[0]["bounce_type"], "hard")
+        self.assertIn("550", marked[0]["bounce_reason"])
+
 if __name__ == "__main__":
     unittest.main()
