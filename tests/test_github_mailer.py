@@ -17,9 +17,9 @@ import github_mailer  # noqa: E402
 
 
 class _FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code=200):
         self._payload = payload
-        self.status_code = 200
+        self.status_code = status_code
 
     def raise_for_status(self):
         return None
@@ -125,6 +125,8 @@ class SendTestModeTests(unittest.TestCase):
         def fake_get(url, **kwargs):
             if url.endswith("/cron/active-domain"):
                 return _FakeResponse(ACTIVE_DOMAIN)
+            if url.endswith("/cron/active-template"):
+                return _FakeResponse({"detail": "no active template"}, 404)
             raise AssertionError(f"unexpected GET {url}")
 
         result = self._run_send_test(fake_get)
@@ -133,21 +135,29 @@ class SendTestModeTests(unittest.TestCase):
         mock_post = result["mock_post"]
         mock_send_smtp = result["mock_send_smtp"]
 
-        # Domain lookup is the only GET, and it is read-only.
-        mock_get.assert_called_once()
-        get_url = mock_get.call_args.args[0]
+        # Domain lookup + read-only active-template probe (404 = use repo
+        # default). Both are read-only GETs.
+        self.assertEqual(mock_get.call_count, 2)
+        get_call = mock_get.call_args_list[0]
+        get_url = get_call.args[0]
         self.assertEqual(
             get_url,
             "https://railway.example.test/api/gv-mailer/cron/active-domain",
         )
         self.assertEqual(
-            mock_get.call_args.kwargs["headers"],
+            get_call.kwargs["headers"],
             {"X-Cron-Secret": "railway-cron-secret"},
         )
         self.assertEqual(
-            mock_get.call_args.kwargs["timeout"],
+            get_call.kwargs["timeout"],
             github_mailer.HTTP_TIMEOUT,
         )
+        template_call = mock_get.call_args_list[1]
+        self.assertEqual(
+            template_call.args[0],
+            "https://railway.example.test/api/gv-mailer/cron/active-template",
+        )
+        self.assertEqual(template_call.kwargs["params"], {"key": "first_outreach"})
 
         # Never touches the school queue or send/fail bookkeeping.
         result["mock_mark_sent"].assert_not_called()
@@ -241,6 +251,8 @@ class SendTestModeTests(unittest.TestCase):
                     "count": 3,
                     "domains": [DISABLED_DOMAIN, CAPPED_DOMAIN],
                 })
+            if url.endswith("/cron/active-template"):
+                return _FakeResponse({"detail": "no active template"}, 404)
             raise AssertionError(f"unexpected GET {url}")
 
         result = self._run_send_test(fake_get)
@@ -252,6 +264,7 @@ class SendTestModeTests(unittest.TestCase):
             [
                 "https://railway.example.test/api/gv-mailer/cron/active-domain",
                 "https://railway.example.test/api/gv-mailer/cron/domains",
+                "https://railway.example.test/api/gv-mailer/cron/active-template",
             ],
         )
         for url in get_urls:
@@ -524,6 +537,8 @@ class ShardOverflowRequestTests(unittest.TestCase):
                 return _FakeResponse(ACTIVE_DOMAIN)
             if url.endswith("/cron/pending-schools"):
                 return _FakeResponse([pending_school])
+            if url.endswith("/cron/active-template"):
+                return _FakeResponse({"detail": "no active template"}, 404)
             raise AssertionError(f"unexpected GET {url}")
 
         env = {

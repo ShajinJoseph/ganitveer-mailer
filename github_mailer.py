@@ -81,6 +81,16 @@ REQUIRED_PLACEHOLDERS = (
     "ally_code",
     "unsubscribe_url",
 )
+# Optional per-school personalization tokens (#29). Substituted when present
+# in a template; missing/blank school fields render as an empty string so a
+# template can safely reference {city} even for schools without a city.
+OPTIONAL_PLACEHOLDERS = (
+    "city",
+    "state",
+    "board",
+    "principal_name",
+)
+VALID_TEMPLATE_KEYS = ("first_outreach", "followup")
 
 # Default attachments: WhatsApp-friendly parent brochure + anonymised sample
 # skill report. The PDF brochure is the PARENT_BROCHURE_FORMAT=pdf alternative.
@@ -196,11 +206,22 @@ def _validate_render_values(values: dict) -> None:
 
 
 def _substitute(template: str, values: dict, *, escape_html: bool,
-                label: str) -> str:
+                label: str, extra_values: Optional[dict] = None) -> str:
     _validate_render_values(values)
     rendered = template
     for key in REQUIRED_PLACEHOLDERS:
         value = str(values.get(key))
+        if escape_html:
+            value = html.escape(value, quote=True)
+        rendered = rendered.replace("{" + key + "}", value)
+    # Optional personalization tokens: substitute when present, blank when not.
+    # Unknown tokens still fail below (unresolved check).
+    extras = extra_values or {}
+    for key in OPTIONAL_PLACEHOLDERS:
+        raw = extras.get(key)
+        if raw is None:
+            raw = values.get(key, "")
+        value = str(raw or "").strip()
         if escape_html:
             value = html.escape(value, quote=True)
         rendered = rendered.replace("{" + key + "}", value)
@@ -213,34 +234,135 @@ def _substitute(template: str, values: dict, *, escape_html: bool,
     return rendered
 
 
-def render_plain(template: str, values: dict, label: str = "template") -> str:
+def render_plain(template: str, values: dict, label: str = "template",
+                 extra_values: Optional[dict] = None) -> str:
     """Substitute placeholders in plain text with no HTML escaping."""
-    return _substitute(template, values, escape_html=False, label=label)
+    return _substitute(template, values, escape_html=False, label=label,
+                       extra_values=extra_values)
 
 
-def render_html(template: str, values: dict, label: str = "template") -> str:
+def render_html(template: str, values: dict, label: str = "template",
+                extra_values: Optional[dict] = None) -> str:
     """Substitute placeholders in HTML, escaping every value (including in
     href/attribute positions) with html.escape(..., quote=True)."""
-    return _substitute(template, values, escape_html=True, label=label)
+    return _substitute(template, values, escape_html=True, label=label,
+                       extra_values=extra_values)
+
+
+def _school_extra_values(school: dict) -> dict:
+    """Optional personalization values for a school row (blank when missing)."""
+    school = school or {}
+    return {key: school.get(key) or "" for key in OPTIONAL_PLACEHOLDERS}
+
+
+def _fetch_active_template(base, headers, key: str = "first_outreach") -> Optional[dict]:
+    """Fetch the active DB template override from the backend (#29).
+
+    Fail-open: any network/HTTP/malformed response returns None so sends fall
+    back to the repo template files rather than failing. A 404 means no DB
+    override has been published for this key.
+    """
+    if key not in VALID_TEMPLATE_KEYS:
+        return None
+    try:
+        resp = requests.get(
+            f"{base}/cron/active-template", headers=headers,
+            params={"key": key}, timeout=HTTP_TIMEOUT,
+        )
+        if getattr(resp, "status_code", None) == 404:
+            return None
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            print(f"[github-mailer] WARNING: /cron/active-template ({key}) "
+                  "returned a non-object; using repo template")
+            return None
+        subject = data.get("subject")
+        text_body = data.get("text_body")
+        html_body = data.get("html_body")
+        if not isinstance(subject, str) or not subject.strip():
+            print(f"[github-mailer] WARNING: active template ({key}) has no "
+                  "subject; using repo template")
+            return None
+        if not isinstance(text_body, str) or not text_body.strip():
+            print(f"[github-mailer] WARNING: active template ({key}) has no "
+                  "text_body; using repo template")
+            return None
+        if key == "first_outreach" and (
+            not isinstance(html_body, str) or not html_body.strip()
+        ):
+            print(f"[github-mailer] WARNING: active template ({key}) has no "
+                  "html_body; using repo template")
+            return None
+        if key != "first_outreach":
+            html_body = None
+        template_id = data.get("template_id")
+        if not isinstance(template_id, str) or not template_id.strip():
+            version = data.get("version")
+            template_id = (
+                f"db:{data.get('template_key') or key}:v{version}"
+                if version else f"db:{key}"
+            )
+        return {
+            "subject": subject.strip(),
+            "text_body": text_body,
+            "html_body": html_body,
+            "template_id": template_id,
+        }
+    except Exception as e:
+        print(f"[github-mailer] WARNING: could not fetch active template "
+              f"({key}): {type(e).__name__}: {e} - using repo template")
+        return None
 
 
 def render_first_outreach(school_name: str, register_url: str,
-                          ally_code: str, unsubscribe_url: str) -> dict:
-    """Render the Season 2 first outreach subject, plain text, and HTML."""
+                          ally_code: str, unsubscribe_url: str,
+                          template: Optional[dict] = None,
+                          extra_values: Optional[dict] = None) -> dict:
+    """Render the Season 2 first outreach subject, plain text, and HTML.
+
+    `template` is an optional active-template override (subject/text_body/
+    html_body/template_id, e.g. from _fetch_active_template); when omitted the
+    repo's templates/season2 files are used."""
     values = {
         "school_name": (school_name or "").strip() or "your school",
         "register_url": (register_url or "").strip(),
         "ally_code": (ally_code or "").strip(),
         "unsubscribe_url": (unsubscribe_url or "").strip(),
     }
-    subject_template = _read_template("first_outreach_subject.txt").strip()
-    text_template = _read_template("first_outreach.txt")
-    html_template = _read_template("first_outreach.html")
+    if template is not None:
+        if not isinstance(template, dict):
+            raise TemplateError("active template override must be an object")
+        subject_template = template.get("subject")
+        text_template = template.get("text_body")
+        html_template = template.get("html_body")
+        if not isinstance(subject_template, str) or not subject_template.strip():
+            raise TemplateError("active template override has no subject")
+        if not isinstance(text_template, str) or not text_template.strip():
+            raise TemplateError("active template override has no text_body")
+        if not isinstance(html_template, str) or not html_template.strip():
+            raise TemplateError("active template override has no html_body")
+        subject_template = subject_template.strip()
+        template_id = template.get("template_id") or "db:first_outreach"
+        subject_label = "active template subject"
+        text_label = "active template text_body"
+        html_label = "active template html_body"
+    else:
+        subject_template = _read_template("first_outreach_subject.txt").strip()
+        text_template = _read_template("first_outreach.txt")
+        html_template = _read_template("first_outreach.html")
+        template_id = SEASON2_FIRST_TEMPLATE_ID
+        subject_label = "first_outreach_subject.txt"
+        text_label = "first_outreach.txt"
+        html_label = "first_outreach.html"
     return {
-        "subject": render_plain(subject_template, values, "first_outreach_subject.txt"),
-        "text_body": render_plain(text_template, values, "first_outreach.txt"),
-        "html_body": render_html(html_template, values, "first_outreach.html"),
-        "template_id": SEASON2_FIRST_TEMPLATE_ID,
+        "subject": render_plain(subject_template, values, subject_label,
+                                extra_values=extra_values),
+        "text_body": render_plain(text_template, values, text_label,
+                                  extra_values=extra_values),
+        "html_body": render_html(html_template, values, html_label,
+                                 extra_values=extra_values),
+        "template_id": template_id,
     }
 
 
@@ -688,6 +810,10 @@ def run_test_send(to_email: str, school_name: str, city: str) -> int:
             register_url=register_url,
             ally_code=ally_code,
             unsubscribe_url=unsubscribe_url,
+            template=_fetch_active_template(base, headers, "first_outreach"),
+            extra_values={
+                "city": city, "state": "", "board": "", "principal_name": "",
+            },
         )
     except TemplateError as e:
         print(f"{TEST_SEND_PREFIX} failed: template render failed: {e}",
@@ -836,7 +962,41 @@ def _inter_send_delay() -> float:
     ])
 
 
-def _send_batch(base, headers, batch, domain, did_smtp):
+def extract_smtp_code(exc) -> Optional[int]:
+    """Extract an SMTP reply code (4xx/5xx) from a send exception, if any.
+
+    Handles smtplib.SMTPRecipientsRefused (recipients -> {addr: (code, msg)}),
+    SMTPResponseException subclasses (smtp_code attr), and a conservative text
+    fallback for wrapped exceptions like 'RuntimeError: (550, b"..." )'."""
+    if exc is None:
+        return None
+    recipients = getattr(exc, "recipients", None)
+    if isinstance(recipients, dict):
+        for value in recipients.values():
+            if isinstance(value, (tuple, list)) and value:
+                try:
+                    code = int(value[0])
+                except (TypeError, ValueError):
+                    continue
+                if 400 <= code <= 599:
+                    return code
+    for attr in ("smtp_code", "code"):
+        raw = getattr(exc, attr, None)
+        if isinstance(raw, bool) or raw is None:
+            continue
+        try:
+            code = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 400 <= code <= 599:
+            return code
+    match = re.search(r"\b([45]\d{2})\b", str(exc))
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _send_batch(base, headers, batch, domain, did_smtp, active_template=None):
     """Send to every school in `batch` using `domain`. A non-uniform 45-180s
     delay is applied before each send after the first; `did_smtp` is threaded
     through so a multi-domain run keeps one global cadence. Returns
@@ -894,6 +1054,8 @@ def _send_batch(base, headers, batch, domain, did_smtp):
                 register_url=register_url,
                 ally_code=ally_code,
                 unsubscribe_url=unsubscribe_url,
+                template=active_template,
+                extra_values=_school_extra_values(school),
             )
         except TemplateError as e:
             print(f"[github-mailer] school {school_id}: template render failed - "
@@ -924,7 +1086,13 @@ def _send_batch(base, headers, batch, domain, did_smtp):
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): send FAILED: {err}")
-            _mark_failed(base, headers, school_id, err, domain_id=domain_id)
+            smtp_code = extract_smtp_code(e)
+            if smtp_code is not None:
+                _mark_failed(base, headers, school_id, err,
+                             domain_id=domain_id, smtp_code=smtp_code)
+            else:
+                _mark_failed(base, headers, school_id, err,
+                             domain_id=domain_id)
             failed += 1
         else:
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): "
@@ -992,8 +1160,12 @@ def _run_single_domain(base, headers, domain_name) -> int:
     shard_note = f", shard {shard}/{shard_count} (overflow allowed)" if shard is not None and shard_count else ""
     print(f"[github-mailer] domain {domain_name}: sending {len(pending)} "
           f"(remaining cap {remaining}, per-run cap {max_per_run}{shard_note}).")
+    active_template = _fetch_active_template(base, headers, "first_outreach")
     try:
-        sent, failed, _ = _send_batch(base, headers, pending, domain, did_smtp=False)
+        sent, failed, _ = _send_batch(
+            base, headers, pending, domain, did_smtp=False,
+            active_template=active_template,
+        )
     except MailerPaused:
         print(f"[github-mailer] Stopped early ({domain_name}) — mailer paused.")
         return 0
@@ -1014,6 +1186,7 @@ def _run_all_domains(base, headers) -> int:
         return 0
 
     print(f"[github-mailer] {len(pending)} pending schools to process.")
+    active_template = _fetch_active_template(base, headers, "first_outreach")
     sent = 0
     failed = 0
     did_smtp = False
@@ -1039,7 +1212,10 @@ def _run_all_domains(base, headers) -> int:
         print(f"[github-mailer] domain {domain.get('domain')} remaining cap {remaining}; "
               f"sending {len(batch)} of {len(pending)} remaining.")
         try:
-            s, f, did_smtp = _send_batch(base, headers, batch, domain, did_smtp)
+            s, f, did_smtp = _send_batch(
+                base, headers, batch, domain, did_smtp,
+                active_template=active_template,
+            )
         except MailerPaused:
             # _send_batch released this batch's unsent rows; release any rows
             # beyond this batch that were claimed by the initial fetch too.
@@ -1148,10 +1324,13 @@ def _mark_sent(
         print(f"[github-mailer] WARNING: mark-sent failed for school {school_id}: {e}")
 
 
-def _mark_failed(base, headers, school_id, error, domain_id=None) -> None:
+def _mark_failed(base, headers, school_id, error, domain_id=None,
+                 smtp_code=None) -> None:
     payload = {"school_id": school_id, "error": error[:500]}
     if domain_id is not None:
         payload["domain_id"] = domain_id
+    if smtp_code is not None:
+        payload["smtp_code"] = smtp_code
     try:
         r = requests.post(
             f"{base}/cron/mark-failed", headers=headers, timeout=HTTP_TIMEOUT,

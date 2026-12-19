@@ -50,26 +50,49 @@ def _env(name: str, default: str = "") -> str:
 # ===========================================================================
 
 def render_followup(school_name: str, register_url: str, ally_code: str,
-                    unsubscribe_url: str) -> dict:
+                    unsubscribe_url: str, template: Optional[dict] = None,
+                    extra_values: Optional[dict] = None) -> dict:
     """Render the Season 2 follow-up subject and plain-text body.
 
     Uses the same placeholder set and validation/escape-free plain rendering as
-    github_mailer.render_first_outreach, reusing its template loader."""
+    github_mailer.render_first_outreach, reusing its template loader. `template`
+    is an optional active-template override from GET /cron/active-template;
+    when omitted the repo's templates/season2 files are used."""
     values = {
         "school_name": (school_name or "").strip() or "your school",
         "register_url": (register_url or "").strip(),
         "ally_code": (ally_code or "").strip(),
         "unsubscribe_url": (unsubscribe_url or "").strip(),
     }
-    subject_template = gm._read_template("followup_subject.txt").strip()
-    text_template = gm._read_template("followup.txt")
+    if template is not None:
+        if not isinstance(template, dict):
+            raise gm.TemplateError("active template override must be an object")
+        subject_template = template.get("subject")
+        text_template = template.get("text_body")
+        if not isinstance(subject_template, str) or not subject_template.strip():
+            raise gm.TemplateError("active template override has no subject")
+        if not isinstance(text_template, str) or not text_template.strip():
+            raise gm.TemplateError("active template override has no text_body")
+        subject_template = subject_template.strip()
+        template_id = template.get("template_id") or "db:followup"
+        subject_label = "active template subject"
+        text_label = "active template text_body"
+    else:
+        subject_template = gm._read_template("followup_subject.txt").strip()
+        text_template = gm._read_template("followup.txt")
+        template_id = FOLLOWUP_TEMPLATE_ID
+        subject_label = "followup_subject.txt"
+        text_label = "followup.txt"
     return {
         "subject": gm.render_plain(
-            subject_template, values, "followup_subject.txt"
+            subject_template, values, subject_label,
+            extra_values=extra_values,
         ),
-        "text_body": gm.render_plain(text_template, values, "followup.txt"),
+        "text_body": gm.render_plain(
+            text_template, values, text_label, extra_values=extra_values
+        ),
         "html_body": None,
-        "template_id": FOLLOWUP_TEMPLATE_ID,
+        "template_id": template_id,
     }
 
 
@@ -138,7 +161,8 @@ def _abort_followup_paused(base, headers, remaining_ids, sent, failed,
     )
 
 
-def _send_followup_batch(base, headers, batch, domain, did_smtp):
+def _send_followup_batch(base, headers, batch, domain, did_smtp,
+                         active_template=None):
     """Send a follow-up to every school in `batch` using `domain`.
 
     A non-uniform 45-180s delay is applied before each send after the first
@@ -199,6 +223,8 @@ def _send_followup_batch(base, headers, batch, domain, did_smtp):
                 register_url=register_url,
                 ally_code=ally_code,
                 unsubscribe_url=unsubscribe_url,
+                template=active_template,
+                extra_values=gm._school_extra_values(school),
             )
         except gm.TemplateError as e:
             print(f"[followup-mailer] school {school_id}: template render failed - "
@@ -267,6 +293,8 @@ def run_followups(base, headers, max_per_run: Optional[int] = None) -> int:
     sent = 0
     failed = 0
     did_smtp = False
+    active_template = None
+    active_template_loaded = False
     while processed < max_per_run:
         try:
             resp = requests.get(
@@ -298,12 +326,17 @@ def run_followups(base, headers, max_per_run: Optional[int] = None) -> int:
             print("[followup-mailer] No pending follow-ups. Nothing to do.")
             break
 
+        if not active_template_loaded:
+            active_template = gm._fetch_active_template(base, headers, "followup")
+            active_template_loaded = True
+
         print(f"[followup-mailer] domain {domain.get('domain')} remaining cap "
               f"{remaining}; sending {len(batch)} follow-up(s) "
               f"(per-run budget {max_per_run}, processed {processed}).")
         try:
             s, f, did_smtp = _send_followup_batch(
-                base, headers, batch, domain, did_smtp
+                base, headers, batch, domain, did_smtp,
+                active_template=active_template,
             )
         except gm.MailerPaused:
             print("[followup-mailer] Stopped early — mailer paused.")
