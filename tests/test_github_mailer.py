@@ -367,6 +367,74 @@ class MessageIdPersistenceTests(unittest.TestCase):
         )
 
 
+class FailedSendAttributionTests(unittest.TestCase):
+    def test_mark_failed_payload_includes_domain_id_when_given(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_failed(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, "SMTP timeout", domain_id=7,
+            )
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["school_id"], 12)
+        self.assertEqual(payload["error"], "SMTP timeout")
+        self.assertEqual(payload["domain_id"], 7)
+
+    def test_mark_failed_payload_omits_domain_id_when_absent(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_failed(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, "SMTP timeout",
+            )
+        self.assertNotIn("domain_id", post.call_args.kwargs["json"])
+
+    def test_send_batch_passes_domain_id_to_mark_failed(self):
+        school = {
+            "id": 5,
+            "email": "school@example.test",
+            "school_name": "Example School",
+            "city": "Bengaluru",
+        }
+        template = {
+            "subject": "GanitVeer for Example School",
+            "text_body": "plain body",
+            "html_body": "<p>html body</p>",
+            "template_id": "s2_first_text_html",
+        }
+        with mock.patch.object(
+            github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
+        ), mock.patch.object(
+            github_mailer, "_resolve_attachment_paths", return_value=[]
+        ), mock.patch.object(
+            github_mailer, "render_first_outreach", return_value=template
+        ), mock.patch.object(
+            github_mailer, "send_smtp",
+            side_effect=RuntimeError("SMTP timeout"),
+        ), mock.patch.object(
+            github_mailer, "_mark_failed"
+        ) as mark_failed:
+            sent, failed, did_smtp = github_mailer._send_batch(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                [school], ACTIVE_DOMAIN, False,
+            )
+        self.assertEqual((sent, failed, did_smtp), (0, 1, True))
+        mark_failed.assert_called_once_with(
+            "https://railway.example.test/api/gv-mailer",
+            {"X-Cron-Secret": "secret"},
+            5,
+            "RuntimeError: SMTP timeout",
+            domain_id=7,
+        )
+
+
 class ShardOverflowRequestTests(unittest.TestCase):
     def test_fetch_pending_sends_overflow_only_when_requested(self):
         with mock.patch.object(

@@ -781,7 +781,8 @@ def _send_batch(base, headers, batch, domain, did_smtp):
 
         if not to_email or "@" not in to_email:
             print(f"[github-mailer] school {school_id}: invalid email, marking failed")
-            _mark_failed(base, headers, school_id, "invalid or missing email")
+            _mark_failed(base, headers, school_id, "invalid or missing email",
+                         domain_id=domain_id)
             failed += 1
             continue
 
@@ -829,7 +830,7 @@ def _send_batch(base, headers, batch, domain, did_smtp):
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): send FAILED: {err}")
-            _mark_failed(base, headers, school_id, err)
+            _mark_failed(base, headers, school_id, err, domain_id=domain_id)
             failed += 1
         else:
             print(f"[github-mailer] school {school_id} ({_mask_email(to_email)}): "
@@ -1031,11 +1032,14 @@ def _mark_sent(base, headers, school_id, domain_id, subject, message_id=None) ->
         print(f"[github-mailer] WARNING: mark-sent failed for school {school_id}: {e}")
 
 
-def _mark_failed(base, headers, school_id, error) -> None:
+def _mark_failed(base, headers, school_id, error, domain_id=None) -> None:
+    payload = {"school_id": school_id, "error": error[:500]}
+    if domain_id is not None:
+        payload["domain_id"] = domain_id
     try:
         r = requests.post(
             f"{base}/cron/mark-failed", headers=headers, timeout=HTTP_TIMEOUT,
-            json={"school_id": school_id, "error": error[:500]},
+            json=payload,
         )
         r.raise_for_status()
     except Exception as e:
