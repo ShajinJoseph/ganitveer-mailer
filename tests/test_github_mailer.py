@@ -321,6 +321,32 @@ class MessageIdPersistenceTests(unittest.TestCase):
             )
         self.assertNotIn("message_id", post.call_args.kwargs["json"])
 
+    def test_mark_sent_payload_includes_template_id_when_given(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_sent(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, 7, "Hello", message_id="<abc@example.test>",
+                template_id="s2_first_text_html",
+            )
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["template_id"], "s2_first_text_html")
+
+    def test_mark_sent_payload_omits_template_id_when_absent(self):
+        with mock.patch.object(
+            github_mailer.requests, "post",
+            return_value=_FakeResponse({"success": True}),
+        ) as post:
+            github_mailer._mark_sent(
+                "https://railway.example.test/api/gv-mailer",
+                {"X-Cron-Secret": "secret"},
+                12, 7, "Hello",
+            )
+        self.assertNotIn("template_id", post.call_args.kwargs["json"])
+
     def test_send_batch_captures_send_smtp_message_id_for_mark_sent(self):
         school = {
             "id": 5,
@@ -366,6 +392,10 @@ class MessageIdPersistenceTests(unittest.TestCase):
         self.assertEqual(
             mark_sent.call_args.kwargs["message_id"],
             "<captured-id@example.test>",
+        )
+        self.assertEqual(
+            mark_sent.call_args.kwargs["template_id"],
+            "s2_first_text_html",
         )
 
 
