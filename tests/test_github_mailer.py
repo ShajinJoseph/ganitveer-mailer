@@ -411,6 +411,8 @@ class FailedSendAttributionTests(unittest.TestCase):
             "template_id": "s2_first_text_html",
         }
         with mock.patch.object(
+            github_mailer, "_get_mailer_enabled", return_value=True
+        ), mock.patch.object(
             github_mailer, "_issue_ally_code", return_value="GV/S2+TEST"
         ), mock.patch.object(
             github_mailer, "_resolve_attachment_paths", return_value=[]
