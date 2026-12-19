@@ -120,6 +120,24 @@ def _mark_followup_failed(base, headers, school_id):
 # Sending
 # ===========================================================================
 
+def _release_followup_claims(base, headers, school_ids) -> int:
+    return gm._release_claims(
+        base, headers, school_ids, endpoint="/cron/release-followup-claims"
+    )
+
+
+def _abort_followup_paused(base, headers, remaining_ids, sent, failed,
+                           did_smtp):
+    released = _release_followup_claims(base, headers, remaining_ids)
+    print(f"[followup-mailer] PAUSED: gv_mailer_enabled is off — aborting batch "
+          f"(sent={sent}, failed={failed}, released={released}, "
+          f"unsent={len(remaining_ids)})")
+    raise gm.MailerPaused(
+        sent=sent, failed=failed, released=released,
+        remaining=len(remaining_ids),
+    )
+
+
 def _send_followup_batch(base, headers, batch, domain, did_smtp):
     """Send a follow-up to every school in `batch` using `domain`.
 
@@ -143,7 +161,13 @@ def _send_followup_batch(base, headers, batch, domain, did_smtp):
               "no emails sent")
         return sent, failed, did_smtp
 
-    for school in batch:
+    for idx, school in enumerate(batch):
+        if not gm._get_mailer_enabled(base, headers):
+            _abort_followup_paused(
+                base, headers, gm._remaining_ids(batch, idx),
+                sent, failed, did_smtp,
+            )
+
         school_id = school.get("id")
         to_email = (school.get("email") or "").strip().split(",")[0].strip()
         school_name = school.get("school_name") or "your school"
@@ -191,6 +215,11 @@ def _send_followup_batch(base, headers, batch, domain, did_smtp):
             delay = gm._inter_send_delay()
             print(f"[followup-mailer] sleeping {delay:.1f}s before next send")
             time.sleep(delay)
+            if not gm._get_mailer_enabled(base, headers):
+                _abort_followup_paused(
+                    base, headers, gm._remaining_ids(batch, idx),
+                    sent, failed, did_smtp,
+                )
 
         try:
             message_id = gm.send_smtp(
@@ -272,9 +301,13 @@ def run_followups(base, headers, max_per_run: Optional[int] = None) -> int:
         print(f"[followup-mailer] domain {domain.get('domain')} remaining cap "
               f"{remaining}; sending {len(batch)} follow-up(s) "
               f"(per-run budget {max_per_run}, processed {processed}).")
-        s, f, did_smtp = _send_followup_batch(
-            base, headers, batch, domain, did_smtp
-        )
+        try:
+            s, f, did_smtp = _send_followup_batch(
+                base, headers, batch, domain, did_smtp
+            )
+        except gm.MailerPaused:
+            print("[followup-mailer] Stopped early — mailer paused.")
+            return 0
         sent += s
         failed += f
         processed += len(batch)

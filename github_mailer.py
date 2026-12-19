@@ -132,6 +132,21 @@ class MissingAttachmentError(Exception):
     """A required attachment asset is missing from disk."""
 
 
+class MailerPaused(Exception):
+    """Raised when the backend master kill-switch (gv_mailer_enabled) is off
+    mid-batch. Carries counters for logging; unsent claims are released first."""
+
+    def __init__(self, sent=0, failed=0, released=0, remaining=0):
+        super().__init__(
+            f"mailer paused (sent={sent}, failed={failed}, "
+            f"released={released}, remaining={remaining})"
+        )
+        self.sent = sent
+        self.failed = failed
+        self.released = released
+        self.remaining = remaining
+
+
 # ===========================================================================
 # Config helpers
 # ===========================================================================
@@ -722,6 +737,73 @@ def _smtp_config(domain: dict):
     return smtp, from_email, from_name
 
 
+def _get_mailer_enabled(base, headers) -> bool:
+    """Re-read the backend master kill-switch via GET /cron/status.
+
+    Fail-closed: a network/HTTP/malformed response is treated as disabled so a
+    broken status probe cannot keep sending after an admin paused the mailer."""
+    try:
+        resp = requests.get(f"{base}/cron/status", headers=headers,
+                            timeout=HTTP_TIMEOUT)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        if "mailer_enabled" not in data:
+            print("[github-mailer] WARNING: /cron/status omitted mailer_enabled "
+                  "- treating as paused")
+            return False
+        return bool(data["mailer_enabled"])
+    except Exception as e:
+        print(f"[github-mailer] WARNING: kill-switch status check failed ({e}) "
+              "- treating as paused")
+        return False
+
+
+def _release_claims(base, headers, school_ids,
+                    endpoint="/cron/release-claims") -> int:
+    """Release un-sent claims after a pause abort. Best-effort: on failure the
+    rows remain claimed until the claim TTL expires, so the run still stops."""
+    ids = []
+    for sid in school_ids or []:
+        if sid is not None:
+            try:
+                ids.append(int(sid))
+            except (TypeError, ValueError):
+                continue
+    if not ids:
+        return 0
+    try:
+        resp = requests.post(
+            f"{base}{endpoint}", headers=headers, timeout=HTTP_TIMEOUT,
+            json={"school_ids": ids},
+        )
+        resp.raise_for_status()
+        data = resp.json() or {}
+        return int(data.get("released") or 0)
+    except Exception as e:
+        print(f"[github-mailer] WARNING: could not release {len(ids)} claim(s) "
+              f"via {endpoint}: {e}")
+        return 0
+
+
+def _remaining_ids(batch, start_index):
+    return [
+        s.get("id") for s in batch[start_index:]
+        if s.get("id") is not None
+    ]
+
+
+def _abort_paused(base, headers, remaining_ids, sent, failed, did_smtp,
+                  endpoint="/cron/release-claims"):
+    released = _release_claims(base, headers, remaining_ids, endpoint=endpoint)
+    print(f"[github-mailer] PAUSED: gv_mailer_enabled is off — aborting batch "
+          f"(sent={sent}, failed={failed}, released={released}, "
+          f"unsent={len(remaining_ids)})")
+    raise MailerPaused(
+        sent=sent, failed=failed, released=released,
+        remaining=len(remaining_ids),
+    )
+
+
 def _fetch_pending(base, headers, limit=None, shard=None, shard_count=None,
                    overflow=False):
     params = {}
@@ -774,7 +856,14 @@ def _send_batch(base, headers, batch, domain, did_smtp):
               "no emails sent")
         return sent, failed, did_smtp
 
-    for school in batch:
+    for idx, school in enumerate(batch):
+        # Re-check the master kill-switch before preparing each send. One small
+        # GET per send (~45-180s apart) gives immediate pause after a settled
+        # send instead of waiting for the rest of the claimed batch.
+        if not _get_mailer_enabled(base, headers):
+            _abort_paused(base, headers, _remaining_ids(batch, idx),
+                          sent, failed, did_smtp)
+
         school_id = school.get("id")
         to_email = (school.get("email") or "").strip().split(",")[0].strip()
         school_name = school.get("school_name") or "your school"
@@ -815,6 +904,11 @@ def _send_batch(base, headers, batch, domain, did_smtp):
             delay = _inter_send_delay()
             print(f"[github-mailer] sleeping {delay:.1f}s before next send")
             time.sleep(delay)
+            # The pause may have been flipped during the sleep: check again
+            # right before opening SMTP so no email goes out after the toggle.
+            if not _get_mailer_enabled(base, headers):
+                _abort_paused(base, headers, _remaining_ids(batch, idx),
+                              sent, failed, did_smtp)
 
         try:
             message_id = send_smtp(smtp, from_email, from_name, to_email,
@@ -896,7 +990,11 @@ def _run_single_domain(base, headers, domain_name) -> int:
     shard_note = f", shard {shard}/{shard_count} (overflow allowed)" if shard is not None and shard_count else ""
     print(f"[github-mailer] domain {domain_name}: sending {len(pending)} "
           f"(remaining cap {remaining}, per-run cap {max_per_run}{shard_note}).")
-    sent, failed, _ = _send_batch(base, headers, pending, domain, did_smtp=False)
+    try:
+        sent, failed, _ = _send_batch(base, headers, pending, domain, did_smtp=False)
+    except MailerPaused:
+        print(f"[github-mailer] Stopped early ({domain_name}) — mailer paused.")
+        return 0
     print(f"[github-mailer] Done ({domain_name}). sent={sent} failed={failed}")
     return 0
 
@@ -935,12 +1033,24 @@ def _run_all_domains(base, headers) -> int:
             print("[github-mailer] all domains at daily cap")
             break
         batch = pending[:remaining]
+        leftover = pending[len(batch):]
         print(f"[github-mailer] domain {domain.get('domain')} remaining cap {remaining}; "
               f"sending {len(batch)} of {len(pending)} remaining.")
-        s, f, did_smtp = _send_batch(base, headers, batch, domain, did_smtp)
+        try:
+            s, f, did_smtp = _send_batch(base, headers, batch, domain, did_smtp)
+        except MailerPaused:
+            # _send_batch released this batch's unsent rows; release any rows
+            # beyond this batch that were claimed by the initial fetch too.
+            if leftover:
+                extra_ids = [x.get("id") for x in leftover if x.get("id") is not None]
+                extra_released = _release_claims(base, headers, extra_ids)
+                print(f"[github-mailer] Released {extra_released} additional "
+                      "unsent claim(s) from the multi-domain batch.")
+            print("[github-mailer] Stopped early — mailer paused.")
+            return 0
         sent += s
         failed += f
-        pending = pending[len(batch):]
+        pending = leftover
         if not pending:
             break
 
