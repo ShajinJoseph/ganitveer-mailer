@@ -36,6 +36,8 @@ Children can start any time from 5 PM to 9 PM IST and have 60 minutes to finish.
 
 Participation is optional. Parents register and pay us directly. We handle the rest.
 
+One reason to register now rather than later: starting this season, a new familiarisation question is released every Sunday for registered children, and stays available only for that week. Questions from earlier weeks are not available after the fact, so the sooner a child is registered, the more of these weekly questions they get before the exam.
+
 Championship registration
 {register_url}
 Ally institution code  {ally_code}
