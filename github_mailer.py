@@ -39,6 +39,7 @@ the school queue; resolves a real sender domain from the Railway backend):
 
 import argparse
 import html
+import json
 import os
 import random
 import re
@@ -75,6 +76,9 @@ UNSUBSCRIBE_POST_BASE_URL = (
 UNSUBSCRIBE_MAILTO = "contact@ganitveer.com"
 
 SEASON2_FIRST_TEMPLATE_ID = "s2_first_text_html"
+FIRST_OUTREACH_VARIATIONS_FILE = "first_outreach_variations.json"
+FIRST_OUTREACH_VARIATION_COUNT = 10
+COORDINATOR_SECTION_MARKER = "Coordinator payouts under your institution code"
 REQUIRED_PLACEHOLDERS = (
     "school_name",
     "register_url",
@@ -120,6 +124,14 @@ FORBIDDEN_SEASON1_PATTERNS = (
     ("old prize wording", re.compile(r"GanitVeer\s+Achievers")),
     ("old signature title", re.compile(r"Founder,\s*GanitVeer")),
     ("apex host", re.compile(r"https://ganitveer\.com")),
+)
+
+# Copy rules for every first-outreach variation.
+FORBIDDEN_FIRST_OUTREACH_PATTERNS = (
+    ("Mitra mention", re.compile(r"mitra", re.IGNORECASE)),
+    ("Instant mention", re.compile(r"instant", re.IGNORECASE)),
+    ("em dash", re.compile(r"\u2014|&mdash;|&#8212;|&#x2014;", re.IGNORECASE)),
+    ("legacy GV-Code wording", re.compile(r"\bGV[- ]?Code\b", re.IGNORECASE)),
 )
 
 _UNRESOLVED_TOKEN_RE = re.compile(r"\{[^{}\r\n]*\}")
@@ -315,15 +327,100 @@ def _fetch_active_template(base, headers, key: str = "first_outreach") -> Option
         return None
 
 
+def load_first_outreach_variations() -> dict:
+    """Load the 10 paired first-outreach variations from disk.
+
+    Only the subject, opening paragraph and closing paragraph rotate; the
+    shared text/HTML bodies in first_outreach.txt/.html carry {opening} and
+    {closing} tokens and are identical for all 10 variants."""
+    path = TEMPLATES_DIR / FIRST_OUTREACH_VARIATIONS_FILE
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise TemplateError(f"could not read variations {path}: {e}") from e
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise TemplateError(f"invalid JSON in {path}: {e}") from e
+    if not isinstance(data, dict):
+        raise TemplateError(f"{path} must contain a JSON object")
+    variations = {}
+    lengths = set()
+    for key in ("subjects", "openings", "closings"):
+        values = data.get(key)
+        if (
+            not isinstance(values, list)
+            or not values
+            or not all(isinstance(v, str) and v.strip() for v in values)
+        ):
+            raise TemplateError(
+                f"{FIRST_OUTREACH_VARIATIONS_FILE} must contain a non-empty "
+                f"list of strings under {key!r}"
+            )
+        variations[key] = [v.strip() for v in values]
+        lengths.add(len(values))
+    if lengths != {FIRST_OUTREACH_VARIATION_COUNT}:
+        raise TemplateError(
+            f"{FIRST_OUTREACH_VARIATIONS_FILE} must contain exactly "
+            f"{FIRST_OUTREACH_VARIATION_COUNT} subjects, openings and closings"
+        )
+    return variations
+
+
+def _compose_first_outreach_variation(variation_index: Optional[int] = None) -> dict:
+    """Select one paired variant and inject its opening/closing into the
+    shared text and HTML bodies. Random selection mirrors the old 10-template
+    rotation; callers may pass an index for previews/tests."""
+    variations = load_first_outreach_variations()
+    count = len(variations["subjects"])
+    if variation_index is None:
+        variation_index = random.randrange(count)
+    elif (
+        isinstance(variation_index, bool)
+        or not isinstance(variation_index, int)
+        or not 0 <= variation_index < count
+    ):
+        raise TemplateError(
+            f"variant_index must be an integer between 0 and {count - 1}"
+        )
+    subject_template = variations["subjects"][variation_index]
+    opening = variations["openings"][variation_index]
+    closing = variations["closings"][variation_index]
+    text_template = _read_template("first_outreach.txt")
+    html_template = _read_template("first_outreach.html")
+    for label, body in (("first_outreach.txt", text_template),
+                        ("first_outreach.html", html_template)):
+        for token in ("{opening}", "{closing}"):
+            if token not in body:
+                raise TemplateError(f"{label} is missing placeholder {token}")
+    text_template = text_template.replace("{opening}", opening).replace(
+        "{closing}", closing
+    )
+    html_template = html_template.replace("{opening}", opening).replace(
+        "{closing}", closing
+    )
+    return {
+        "index": variation_index,
+        "count": count,
+        "subject_template": subject_template,
+        "text_template": text_template,
+        "html_template": html_template,
+        "template_id": f"{SEASON2_FIRST_TEMPLATE_ID}:v{variation_index + 1}",
+    }
+
+
 def render_first_outreach(school_name: str, register_url: str,
                           ally_code: str, unsubscribe_url: str,
                           template: Optional[dict] = None,
-                          extra_values: Optional[dict] = None) -> dict:
+                          extra_values: Optional[dict] = None,
+                          variant_index: Optional[int] = None) -> dict:
     """Render the Season 2 first outreach subject, plain text, and HTML.
 
     `template` is an optional active-template override (subject/text_body/
-    html_body/template_id, e.g. from _fetch_active_template); when omitted the
-    repo's templates/season2 files are used."""
+    html_body/template_id, e.g. from _fetch_active_template). When an override
+    is active it replaces ALL 10 rotating variants with that single version.
+    Otherwise one of the 10 paired variations is chosen (randomly, or by
+    `variant_index` for previews/tests) and injected into the shared body."""
     values = {
         "school_name": (school_name or "").strip() or "your school",
         "register_url": (register_url or "").strip(),
@@ -348,13 +445,15 @@ def render_first_outreach(school_name: str, register_url: str,
         text_label = "active template text_body"
         html_label = "active template html_body"
     else:
-        subject_template = _read_template("first_outreach_subject.txt").strip()
-        text_template = _read_template("first_outreach.txt")
-        html_template = _read_template("first_outreach.html")
-        template_id = SEASON2_FIRST_TEMPLATE_ID
-        subject_label = "first_outreach_subject.txt"
-        text_label = "first_outreach.txt"
-        html_label = "first_outreach.html"
+        variation = _compose_first_outreach_variation(variant_index)
+        variant_no = variation["index"] + 1
+        subject_template = variation["subject_template"]
+        text_template = variation["text_template"]
+        html_template = variation["html_template"]
+        template_id = variation["template_id"]
+        subject_label = f"first_outreach variation {variant_no} subject"
+        text_label = f"first_outreach variation {variant_no} text"
+        html_label = f"first_outreach variation {variant_no} HTML"
     return {
         "subject": render_plain(subject_template, values, subject_label,
                                 extra_values=extra_values),
@@ -558,29 +657,35 @@ def _sample_values() -> dict:
 
 
 def preview_templates() -> int:
-    """Render the Season 2 first outreach with sample data and print it."""
+    """Render the Season 2 first outreach variants with sample data and print them."""
     values = _sample_values()
     try:
+        variations = load_first_outreach_variations()
         rendered = render_first_outreach(
             school_name=values["school_name"],
             register_url=values["register_url"],
             ally_code=values["ally_code"],
             unsubscribe_url=values["unsubscribe_url"],
+            variant_index=0,
         )
         attachments = first_outreach_attachments()
     except (TemplateError, MissingAttachmentError) as e:
         print(f"[github-mailer] preview failed: {e}", file=sys.stderr)
         return 1
 
-    print("=== Season 2 first outreach: subject ===")
+    print("=== Season 2 first outreach: subjects (10 variants) ===")
+    for idx, subject in enumerate(variations["subjects"], 1):
+        print(f"{idx:2d}. {subject}")
+    print()
+    print("=== Season 2 first outreach: variant 1 subject ===")
     print(rendered["subject"])
     print()
-    print("=== Season 2 first outreach: plain text ===")
+    print("=== Season 2 first outreach: variant 1 plain text ===")
     sys.stdout.write(rendered["text_body"])
     if not rendered["text_body"].endswith("\n"):
         print()
     print()
-    print("=== Season 2 first outreach: HTML ===")
+    print("=== Season 2 first outreach: variant 1 HTML ===")
     sys.stdout.write(rendered["html_body"])
     if not rendered["html_body"].endswith("\n"):
         print()
@@ -592,99 +697,183 @@ def preview_templates() -> int:
 
 
 def validate_templates() -> int:
-    """Validate Season 2 templates, escaping, placeholders, and assets."""
+    """Validate the 10 first-outreach variations, escaping, placeholders, and assets."""
     errors = []
 
-    subject_tpl = text_tpl = html_tpl = None
+    variations = None
+    base_text_tpl = base_html_tpl = None
     try:
-        subject_tpl = _read_template("first_outreach_subject.txt").strip()
-        text_tpl = _read_template("first_outreach.txt")
-        html_tpl = _read_template("first_outreach.html")
+        variations = load_first_outreach_variations()
+        base_text_tpl = _read_template("first_outreach.txt")
+        base_html_tpl = _read_template("first_outreach.html")
     except TemplateError as e:
         errors.append(str(e))
 
-    sources = {
-        "first_outreach_subject.txt": subject_tpl,
-        "first_outreach.txt": text_tpl,
-        "first_outreach.html": html_tpl,
-    }
+    if (
+        variations is not None
+        and base_text_tpl is not None
+        and base_html_tpl is not None
+    ):
+        for label, body in (
+            ("first_outreach.txt", base_text_tpl),
+            ("first_outreach.html", base_html_tpl),
+        ):
+            for token in ("{opening}", "{closing}"):
+                if token not in body:
+                    errors.append(f"{label} is missing placeholder {token}")
+            if any(_SUBJECT_PREFIX_RE.match(line) for line in body.splitlines()):
+                errors.append(f"{label} must not contain a Subject: line")
 
-    if subject_tpl is not None:
-        if not subject_tpl:
-            errors.append("first_outreach_subject.txt is empty")
-        if "\n" in subject_tpl or "\r" in subject_tpl:
-            errors.append("first_outreach_subject.txt must be a single line")
-        if _SUBJECT_PREFIX_RE.match(subject_tpl):
-            errors.append("first_outreach_subject.txt must not include a 'Subject:' prefix")
-        if subject_tpl.lower().startswith("re:"):
-            errors.append("first_outreach_subject.txt must not start with 'Re:'")
-
-    for label in ("first_outreach.txt", "first_outreach.html"):
-        source = sources.get(label)
-        if source is None:
-            continue
-        if any(_SUBJECT_PREFIX_RE.match(line) for line in source.splitlines()):
-            errors.append(f"{label} must not contain a Subject: line")
-        for key in REQUIRED_PLACEHOLDERS:
-            if "{" + key + "}" not in source:
-                errors.append(f"{label} is missing placeholder {{{key}}}")
-
-    for label, source in sources.items():
-        if source is None:
-            continue
-        for description, pattern in FORBIDDEN_SEASON1_PATTERNS:
-            if pattern.search(source):
+        for key in ("subjects", "openings", "closings"):
+            if len(set(variations[key])) != len(variations[key]):
                 errors.append(
-                    f"{label} contains forbidden Season 1 pattern ({description}): "
-                    f"{pattern.pattern!r}"
+                    f"{FIRST_OUTREACH_VARIATIONS_FILE} {key} must contain "
+                    "10 distinct entries"
                 )
 
-    values = _sample_values()
-    if text_tpl is not None and html_tpl is not None and subject_tpl is not None:
-        try:
-            rendered = render_first_outreach(
-                school_name=values["school_name"],
-                register_url=values["register_url"],
-                ally_code=values["ally_code"],
-                unsubscribe_url=values["unsubscribe_url"],
+        for idx, subject_tpl in enumerate(variations["subjects"], 1):
+            if not subject_tpl:
+                errors.append(f"subject variation {idx} is empty")
+            if "\n" in subject_tpl or "\r" in subject_tpl:
+                errors.append(f"subject variation {idx} must be a single line")
+            if _SUBJECT_PREFIX_RE.match(subject_tpl):
+                errors.append(
+                    f"subject variation {idx} must not include a 'Subject:' prefix"
+                )
+            if subject_tpl.lower().startswith("re:"):
+                errors.append(f"subject variation {idx} must not start with 'Re:'")
+
+        values = _sample_values()
+        for i in range(len(variations["subjects"])):
+            variant_no = i + 1
+            opening = variations["openings"][i]
+            closing = variations["closings"][i]
+            subject_tpl = variations["subjects"][i]
+            text_tpl = base_text_tpl.replace("{opening}", opening).replace(
+                "{closing}", closing
             )
-            if rendered["subject"] != subject_tpl:
-                errors.append("rendered subject does not match first_outreach_subject.txt")
-            if SAMPLE_SCHOOL_NAME not in rendered["text_body"]:
-                errors.append("plain text did not preserve the sample school name verbatim")
-            if SAMPLE_SCHOOL_NAME in rendered["html_body"]:
-                errors.append("HTML contains unescaped sample school name")
-            if "St. Mary&#x27;s &amp; St. Joseph&#x27;s School" not in rendered["html_body"]:
-                errors.append("HTML did not escape '&' and apostrophe in school name")
-            for token in _UNRESOLVED_TOKEN_RE.findall(rendered["text_body"]):
-                errors.append(f"unresolved token in rendered plain text: {token}")
-            for token in _UNRESOLVED_TOKEN_RE.findall(rendered["html_body"]):
-                errors.append(f"unresolved token in rendered HTML: {token}")
+            html_tpl = base_html_tpl.replace("{opening}", opening).replace(
+                "{closing}", closing
+            )
+            sources = {
+                f"variant {variant_no} subject": subject_tpl,
+                f"variant {variant_no} plain text": text_tpl,
+                f"variant {variant_no} HTML": html_tpl,
+            }
+            for label, source in sources.items():
+                for description, pattern in FORBIDDEN_SEASON1_PATTERNS:
+                    if pattern.search(source):
+                        errors.append(
+                            f"{label} contains forbidden Season 1 pattern "
+                            f"({description}): {pattern.pattern!r}"
+                        )
+                for description, pattern in FORBIDDEN_FIRST_OUTREACH_PATTERNS:
+                    if pattern.search(source):
+                        errors.append(
+                            f"{label} contains forbidden pattern "
+                            f"({description}): {pattern.pattern!r}"
+                        )
 
-            special_values = dict(values)
-            special_values["school_name"] = 'A & B <C> "D" \'E\''
-            special_html = render_html(html_tpl, special_values, "HTML escaping test")
-            expected_escaped = "A &amp; B &lt;C&gt; &quot;D&quot; &#x27;E&#x27;"
-            if expected_escaped not in special_html:
-                errors.append("HTML escaping did not escape &, <, >, \", and '")
-            for raw in ('A & B', "<C>", '"D"', "'E'"):
-                if raw in special_html:
-                    errors.append(f"HTML escaping left raw value in output: {raw!r}")
+            for label, source in (
+                (f"variant {variant_no} plain text", text_tpl),
+                (f"variant {variant_no} HTML", html_tpl),
+            ):
+                for key in REQUIRED_PLACEHOLDERS:
+                    if "{" + key + "}" not in source:
+                        errors.append(
+                            f"{label} is missing placeholder {{{key}}}"
+                        )
+                if COORDINATOR_SECTION_MARKER not in source:
+                    errors.append(
+                        f"{label} is missing the Coordinator payouts section"
+                    )
+                elif "₹50" not in source:
+                    errors.append(
+                        f"{label} Coordinator payouts section is missing ₹50"
+                    )
 
-            attr_values = dict(values)
-            attr_values["register_url"] = 'https://example.test/r?q="a&b'
-            attr_values["unsubscribe_url"] = 'https://example.test/u?q="c&d'
-            attr_values["ally_code"] = 'A&B"C'
-            attr_html = render_html(html_tpl, attr_values, "HTML attribute escaping test")
-            for raw in ('q="a', 'q="c', 'A&B"C'):
-                if raw in attr_html:
-                    errors.append(f"HTML attribute escaping left raw value: {raw!r}")
-            if 'q=&quot;a&amp;b' not in attr_html:
-                errors.append("HTML attribute escaping did not escape register_url")
-            if 'q=&quot;c&amp;d' not in attr_html:
-                errors.append("HTML attribute escaping did not escape unsubscribe_url")
-        except TemplateError as e:
-            errors.append(str(e))
+            try:
+                rendered = render_first_outreach(
+                    school_name=values["school_name"],
+                    register_url=values["register_url"],
+                    ally_code=values["ally_code"],
+                    unsubscribe_url=values["unsubscribe_url"],
+                    variant_index=i,
+                )
+                expected_subject = render_plain(
+                    subject_tpl, values, f"variant {variant_no} subject"
+                )
+                if rendered["subject"] != expected_subject:
+                    errors.append(
+                        f"variant {variant_no} rendered subject mismatch"
+                    )
+                if SAMPLE_SCHOOL_NAME not in rendered["text_body"]:
+                    errors.append(
+                        f"variant {variant_no} plain text did not preserve "
+                        "the sample school name verbatim"
+                    )
+                if SAMPLE_SCHOOL_NAME in rendered["html_body"]:
+                    errors.append(
+                        f"variant {variant_no} HTML contains unescaped "
+                        "sample school name"
+                    )
+                if (
+                    "St. Mary&#x27;s &amp; St. Joseph&#x27;s School"
+                    not in rendered["html_body"]
+                ):
+                    errors.append(
+                        f"variant {variant_no} HTML did not escape '&' and "
+                        "apostrophe in school name"
+                    )
+                for token in _UNRESOLVED_TOKEN_RE.findall(rendered["text_body"]):
+                    errors.append(
+                        f"unresolved token in variant {variant_no} plain "
+                        f"text: {token}"
+                    )
+                for token in _UNRESOLVED_TOKEN_RE.findall(rendered["html_body"]):
+                    errors.append(
+                        f"unresolved token in variant {variant_no} HTML: {token}"
+                    )
+            except TemplateError as e:
+                errors.append(f"variant {variant_no}: {e}")
+
+            if i == 0:
+                special_values = dict(values)
+                special_values["school_name"] = 'A & B <C> "D" \'E\''
+                special_html = render_html(
+                    html_tpl, special_values, "variant 1 HTML escaping test"
+                )
+                expected_escaped = "A &amp; B &lt;C&gt; &quot;D&quot; &#x27;E&#x27;"
+                if expected_escaped not in special_html:
+                    errors.append(
+                        "HTML escaping did not escape &, <, >, \", and '"
+                    )
+                for raw in ('A & B', "<C>", '"D"', "'E'"):
+                    if raw in special_html:
+                        errors.append(
+                            f"HTML escaping left raw value in output: {raw!r}"
+                        )
+
+                attr_values = dict(values)
+                attr_values["register_url"] = 'https://example.test/r?q="a&b'
+                attr_values["unsubscribe_url"] = 'https://example.test/u?q="c&d'
+                attr_values["ally_code"] = 'A&B"C'
+                attr_html = render_html(
+                    html_tpl, attr_values, "variant 1 HTML attribute escaping test"
+                )
+                for raw in ('q="a', 'q="c', 'A&B"C'):
+                    if raw in attr_html:
+                        errors.append(
+                            f"HTML attribute escaping left raw value: {raw!r}"
+                        )
+                if 'q=&quot;a&amp;b' not in attr_html:
+                    errors.append(
+                        "HTML attribute escaping did not escape register_url"
+                    )
+                if 'q=&quot;c&amp;d' not in attr_html:
+                    errors.append(
+                        "HTML attribute escaping did not escape unsubscribe_url"
+                    )
 
     try:
         names = first_outreach_attachments()
@@ -712,10 +901,9 @@ def validate_templates() -> int:
         print(f"[github-mailer] validation FAILED with {len(errors)} error(s)",
               file=sys.stderr)
         return 1
-    print("[github-mailer] validation OK: Season 2 templates, escaping, "
-          "placeholders, and required attachments are valid")
+    print("[github-mailer] validation OK: 10 first-outreach variations, "
+          "escaping, placeholders, and required attachments are valid")
     return 0
-
 
 # ===========================================================================
 # Manual end-to-end test send

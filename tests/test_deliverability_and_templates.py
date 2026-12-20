@@ -1,6 +1,8 @@
 """Tests for #29 template overrides + #30 DNS/SMTP deliverability diagnostics
 in ganitveer-mailer (all network/SMTP mocked)."""
 
+import contextlib
+import io
 import os
 import smtplib
 import sys
@@ -353,8 +355,12 @@ class TemplateOverrideTests(unittest.TestCase):
             ally_code="GV/S2+TEST",
             unsubscribe_url="https://example.test/u",
             extra_values={"principal_name": "Dr. X", "city": "Pune"},
+            variant_index=0,
         )
-        self.assertEqual(out["template_id"], github_mailer.SEASON2_FIRST_TEMPLATE_ID)
+        self.assertEqual(
+            out["template_id"],
+            f"{github_mailer.SEASON2_FIRST_TEMPLATE_ID}:v1",
+        )
         self.assertIn("Example School", out["text_body"])
         self.assertNotIn("{", out["text_body"])
 
@@ -396,6 +402,158 @@ class TemplateOverrideTests(unittest.TestCase):
             github_mailer._school_extra_values({"city": "Pune"}),
             {"city": "Pune", "state": "", "board": "", "principal_name": ""},
         )
+
+
+class FirstOutreachVariationTests(unittest.TestCase):
+    VALUES = {
+        "school_name": "St. Mary's & Sons",
+        "register_url": "https://www.ganitveer.com/register?ally=GV/S2+TEST",
+        "ally_code": "GV/S2+TEST",
+        "unsubscribe_url": "https://www.ganitveer.com/unsubscribe?email=a%40b.test",
+    }
+
+    def test_ten_distinct_paired_variants_share_core_body(self):
+        variations = github_mailer.load_first_outreach_variations()
+        self.assertEqual(len(variations["subjects"]), 10)
+        self.assertEqual(len(variations["openings"]), 10)
+        self.assertEqual(len(variations["closings"]), 10)
+        for key in ("subjects", "openings", "closings"):
+            self.assertEqual(len(set(variations[key])), 10, key)
+
+        for idx in range(10):
+            out = github_mailer.render_first_outreach(
+                **self.VALUES, variant_index=idx
+            )
+            subject = variations["subjects"][idx]
+            opening = variations["openings"][idx].replace(
+                "{school_name}", self.VALUES["school_name"]
+            )
+            closing = variations["closings"][idx]
+            self.assertEqual(out["subject"], subject)
+            self.assertEqual(
+                out["template_id"],
+                f"{github_mailer.SEASON2_FIRST_TEMPLATE_ID}:v{idx + 1}",
+            )
+            self.assertIn(opening, out["text_body"])
+            self.assertIn(closing, out["text_body"])
+            self.assertIn(closing, out["html_body"])
+            for marker in (
+                "Coordinator payouts under your institution code",
+                "₹50 before any applicable tax deduction",
+                "Silver   |   100+ verified registrations   |   ₹5,000",
+                "₹1,00,000 in cash prizes for children",
+                "Sunday, 11 April 2027",
+                "Ally institution code",
+            ):
+                self.assertIn(marker, out["text_body"])
+
+    def test_random_selection_keeps_subject_opening_closing_paired(self):
+        variations = github_mailer.load_first_outreach_variations()
+        with mock.patch.object(
+            github_mailer.random, "randrange", return_value=4
+        ) as randrange:
+            out = github_mailer.render_first_outreach(**self.VALUES)
+        randrange.assert_called_once_with(10)
+        self.assertEqual(out["subject"], variations["subjects"][4])
+        opening = variations["openings"][4].replace(
+            "{school_name}", self.VALUES["school_name"]
+        )
+        self.assertIn(opening, out["text_body"])
+        self.assertIn(variations["closings"][4], out["text_body"])
+        self.assertEqual(out["template_id"], "s2_first_text_html:v5")
+
+    def test_active_template_override_replaces_all_rotation(self):
+        override = {
+            "subject": "Single override for {school_name}",
+            "text_body": TEMPLATE_TEXT,
+            "html_body": TEMPLATE_HTML,
+            "template_id": "db:first_outreach:v9",
+        }
+        out = github_mailer.render_first_outreach(
+            **self.VALUES, template=override, variant_index=5
+        )
+        self.assertEqual(out["subject"], "Single override for St. Mary's & Sons")
+        self.assertEqual(out["template_id"], "db:first_outreach:v9")
+        self.assertNotIn("Coordinator payouts", out["text_body"])
+        self.assertNotIn("₹1,00,000", out["text_body"])
+
+    def test_invalid_variant_index_raises_template_error(self):
+        for bad in (-1, 10, "1", True, 1.5):
+            with self.assertRaises(github_mailer.TemplateError):
+                github_mailer.render_first_outreach(
+                    **self.VALUES, variant_index=bad
+                )
+
+    def test_all_ten_variations_obey_copy_rules(self):
+        for idx in range(10):
+            out = github_mailer.render_first_outreach(
+                **self.VALUES, variant_index=idx
+            )
+            combined = "\n".join((
+                out["subject"], out["text_body"], out["html_body"]
+            ))
+            self.assertNotIn("mitra", combined.lower(), f"variant {idx + 1}")
+            self.assertNotIn("instant", combined.lower(), f"variant {idx + 1}")
+            self.assertNotIn("\u2014", combined, f"variant {idx + 1}")
+            self.assertNotIn("&mdash;", combined.lower(), f"variant {idx + 1}")
+            self.assertNotIn("GV-Code", combined, f"variant {idx + 1}")
+            self.assertNotIn(
+                "one question every Sunday", combined, f"variant {idx + 1}"
+            )
+            for body in (out["text_body"], out["html_body"]):
+                self.assertIn(
+                    github_mailer.COORDINATOR_SECTION_MARKER, body,
+                    f"variant {idx + 1}",
+                )
+                self.assertIn("₹50", body, f"variant {idx + 1}")
+
+    def test_validate_checks_all_variations_and_passes(self):
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(github_mailer.validate_templates(), 0)
+
+    def test_validate_rejects_mitra_instant_em_dash_and_missing_coordinator(self):
+        variations = github_mailer.load_first_outreach_variations()
+        for label, mutate in (
+            ("mitra", lambda v: v["subjects"].__setitem__(0, "Mitra for schools")),
+            ("instant", lambda v: v["openings"].__setitem__(
+                0, "Instant Assessment for {school_name}.")),
+            ("emdash", lambda v: v["closings"].__setitem__(
+                9, variations["closings"][9] + " \u2014 thank you")),
+        ):
+            bad = {
+                key: list(values) for key, values in variations.items()
+            }
+            mutate(bad)
+            with mock.patch.object(
+                github_mailer, "load_first_outreach_variations",
+                return_value=bad,
+            ):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = github_mailer.validate_templates()
+            self.assertEqual(rc, 1, label)
+            self.assertIn("VALIDATION ERROR", stderr.getvalue(), label)
+            self.assertIn("forbidden pattern", stderr.getvalue(), label)
+
+        # A missing Coordinator section is caught too.
+        real_read = github_mailer._read_template
+
+        def no_coordinator(name):
+            if name in ("first_outreach.txt", "first_outreach.html"):
+                return real_read(name).replace(
+                    github_mailer.COORDINATOR_SECTION_MARKER, "School note"
+                )
+            return real_read(name)
+
+        with mock.patch.object(
+            github_mailer, "_read_template", side_effect=no_coordinator
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = github_mailer.validate_templates()
+        self.assertEqual(rc, 1)
+        self.assertIn("missing the Coordinator payouts section", stderr.getvalue())
 
 
 class FetchActiveTemplateTests(unittest.TestCase):

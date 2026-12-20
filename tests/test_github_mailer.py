@@ -89,6 +89,9 @@ class SendTestModeTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(
+                    github_mailer.random, "randrange", return_value=0
+                ), \
+                mock.patch.object(
                     github_mailer.requests, "get",
                     side_effect=get_side_effect,
                 ) as mock_get, \
@@ -214,6 +217,7 @@ class SendTestModeTests(unittest.TestCase):
             register_url="https://www.ganitveer.com/register?ally=GV%2FS2%2BTEST",
             ally_code="GV/S2+TEST",
             unsubscribe_url="https://www.ganitveer.com/unsubscribe?email=founder%40example.com",
+            variant_index=0,
         )
         self.assertEqual(send_args[4], expected["subject"])
         self.assertEqual(send_args[5], expected["text_body"])

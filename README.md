@@ -18,11 +18,26 @@ copy to schools only (no coaching/abacus segmentation). Queue selection on
 Templates live in [`templates/season2/`](templates/season2/README.md) and are
 loaded relative to `github_mailer.py`:
 
-- **Live, sent by the mailer:** `first_outreach_subject.txt`,
-  `first_outreach.txt` (plain text), `first_outreach.html` (HTML alternative).
+- **Live, sent by the mailer:** `first_outreach_variations.json` (10 paired
+  subject/opening/closing variations), `first_outreach.txt` (shared plain-text
+  body with `{opening}` and `{closing}` tokens), `first_outreach.html` (shared
+  HTML alternative with the same tokens).
 - **Reference only, not loaded or sent:** `followup.txt`,
-  `followup_subject.txt`, `parent_whatsapp_message.txt`,
-  `instant_assessment_reply.txt`.
+  `followup_subject.txt`, `parent_whatsapp_message.txt`.
+
+The first-touch email rotates across 10 paired variations (variant *i* uses
+subject *i*, opening *i* and closing *i*). Each send picks one variant at
+random, giving 10 distinct subjects, openings and closings over the shared
+middle body. The only rotated parts are the subject, opening paragraph and
+closing paragraph; Ally tiers, Coordinator payouts, prizes, skill report,
+event details and registration block are shared across all 10. The rendered
+`template_id` records the selected variant, e.g. `s2_first_text_html:v3`.
+
+A DB-backed active template override (`/cron/active-template?key=first_outreach`,
+configured in the admin Templates tab) remains a manual single-version escape
+hatch: when one is active, it replaces all 10 variations for every send (and
+keeps its own `template_id`, e.g. `db:first_outreach:v4`). When no override is
+active (404), the mailer rotates through the 10 local variations.
 
 Placeholders are single-brace tokens substituted with `str.replace`:
 `{school_name}`, `{register_url}`, `{ally_code}`, `{unsubscribe_url}`. Plain
@@ -83,14 +98,15 @@ python github_mailer.py --preview
 python github_mailer.py --validate
 ```
 
-`--preview` renders the Season 2 first-outreach subject, plain text, and HTML
-with sample data (school name `St. Mary's & St. Joseph's School`, plus a
-URL-sensitive Ally code) and lists the required attachments.
+`--preview` lists all 10 variation subjects and renders variant 1's plain text
+and HTML with sample data (school name `St. Mary's & St. Joseph's School`, plus
+a URL-sensitive Ally code) and lists the required attachments.
 
-`--validate` checks template loading, required placeholders, HTML escaping
-(including attribute values), absence of unresolved tokens, required
-attachment files, and absence of Season 1 facts/copy. The daily workflow runs
-`--validate` before the send step.
+`--validate` checks all 10 variations for template loading, required
+placeholders, HTML escaping (including attribute values), absence of unresolved
+tokens, required attachment files, absence of Season 1 facts/copy, no Mitra or
+Instant mentions, no em dashes, and presence of the Coordinator payouts
+section. The daily workflow runs `--validate` before the send step.
 
 ### Runtime environment
 
