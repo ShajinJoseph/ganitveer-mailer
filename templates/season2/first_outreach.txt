@@ -1,6 +1,6 @@
 Dear Principal,
 
-I’d like to invite {school_name} to GanitVeer Season 2, a national online maths championship for children aged 5–10.
+{opening}
 
 Through GanitVeer Allies, qualifying schools receive a framed award, public recognition on our website and a cash reward paid directly to the school.
 
@@ -8,7 +8,17 @@ Silver   |   100+ verified registrations   |   ₹5,000
 Gold   |   500+ verified registrations   |   ₹20,000
 Diamond   |   1,000+ verified registrations   |   ₹35,000
 
-We announce awards after results, based on verified registrations credited to your school this season. https://www.ganitveer.com/allies
+We announce awards after results, based on verified registrations credited to your school this season. Applying for an Ally institution code is free and does not by itself confer Ally status. https://www.ganitveer.com/allies
+
+Coordinator payouts under your institution code
+
+A school with an Ally institution code can choose to attach a Coordinator payee to that code. Coordinator is not a separate programme, code or application. It sits under the school’s existing Ally institution code.
+
+Each confirmed registration attributed to the school’s own code earns a Coordinator payout of ₹50 before any applicable tax deduction. Coordinator registrations count independently of Ally tier thresholds, so the school does not need to reach Silver, Gold or Diamond for them to count.
+
+Coordinator payouts are confirmed manually only. The school emails us from its own official school-domain address, and GanitVeer records the payee name, bank details, IFSC and PAN. There is no self-serve form.
+
+The Coordinator payout is separate from the GanitVeer Allies cash reward. The Ally reward is paid to the institution, while the Coordinator payout goes to the confirmed payee, who may or may not be the same. Full details are at https://www.ganitveer.com/allies
 
 ₹1,00,000 in cash prizes for children
 
@@ -22,13 +32,15 @@ Every participant receives a digital report and certificate after results, plus 
 
 Sunday, 11 April 2027  |  Online from home  |  ₹590 including GST
 
-Children can start any time from 5 PM to 9 PM IST and have 60 minutes to finish. Each registered child receives one question every Sunday before the event to get familiar with the video stories.
+Children can start any time from 5 PM to 9 PM IST and have 60 minutes to finish.
 
-Please share the attached parent brochure with families of children aged 5–10 using either your school’s link or GV-Code. Participation is optional. Parents register and pay us directly. We handle the rest.
+Participation is optional. Parents register and pay us directly. We handle the rest.
 
 Championship registration
 {register_url}
-School GV-Code  {ally_code}
+Ally institution code  {ally_code}
+
+{closing}
 
 Warm regards,
 Shajin Joseph

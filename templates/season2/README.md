@@ -1,9 +1,9 @@
 # Season 2 school outreach templates
 
-Copy source of truth: `GanitVeer_School_Email_Pack.zip` (Bhavya's Season 2 pack,
-17 December 2026). The plain-text bodies and subjects are copied verbatim from
-the pack; the HTML keeps the same copy and placeholders with light inline-CSS
-layout polish for email clients.
+Base copy source: `GanitVeer_School_Email_Pack.zip` (Bhavya's Season 2 pack,
+17 December 2026), updated with the verified Season 2 facts currently live on
+ganitveer.com. The first-touch email rotates across 10 paired variations of
+the subject, opening paragraph and closing paragraph.
 
 ## Placeholders
 
@@ -12,8 +12,10 @@ Templates use single-brace tokens, substituted with `str.replace` by
 
 - `{school_name}` — recipient school name
 - `{register_url}` — `https://www.ganitveer.com/register?ally=<url-encoded code>`
-- `{ally_code}` — the school's GanitVeer Ally referral code
+- `{ally_code}` — the school's Ally institution code
 - `{unsubscribe_url}` — per-recipient unsubscribe URL
+- `{opening}` / `{closing}` — internal tokens in `first_outreach.txt` and
+  `first_outreach.html`, replaced with the selected variation before rendering
 
 HTML renderings escape every substituted value with `html.escape(..., quote=True)`,
 including values inside `href="..."` attributes.
@@ -22,13 +24,12 @@ including values inside `href="..."` attributes.
 
 | File | Status | Notes |
 |---|---|---|
-| `first_outreach_subject.txt` | **Live** | Subject line used by the daily mailer. |
-| `first_outreach.txt` | **Live** | Plain-text first outreach body (no `Subject:` line). |
-| `first_outreach.html` | **Live** | HTML alternative for the same first outreach email. |
+| `first_outreach_variations.json` | **Live** | 10 paired subjects, openings and closings for first outreach rotation. |
+| `first_outreach.txt` | **Live** | Shared plain-text first outreach body with `{opening}` / `{closing}` tokens. |
+| `first_outreach.html` | **Live** | Shared HTML alternative for the same first outreach email. |
 | `followup.txt` | **Live** | Plain-text follow-up body from the pack, sent by `followup_mailer.py` (plain text only; no HTML alternative). |
 | `followup_subject.txt` | **Live** | Follow-up subject from the pack (already begins `Re:`), sent by `followup_mailer.py`. |
 | `parent_whatsapp_message.txt` | Reference only | Copyable parent WhatsApp caption. Not included in or attached to any email. |
-| `instant_assessment_reply.txt` | Reference only | Manual reply template for families asking for another date. Not sent by the mailer. |
 
 ## Follow-up mailer
 
@@ -65,10 +66,16 @@ python github_mailer.py --preview
 python github_mailer.py --validate
 ```
 
-`--preview` renders the first-outreach subject, plain text, and HTML using a
-sample school name containing `&` and an apostrophe. `--validate` checks
-template loading, placeholder coverage, HTML escaping, no unresolved
-placeholder tokens, required attachments, and the absence of Season 1 copy.
+`--preview` lists all 10 first-outreach subjects and renders variant 1's plain
+text and HTML using a sample school name containing `&` and an apostrophe.
+`--validate` checks all 10 variations for template loading, placeholder
+coverage, HTML escaping, no unresolved placeholder tokens, required
+attachments, absence of Season 1 copy, no Mitra or Instant mentions, no em
+dashes, and presence of the Coordinator payouts section.
+
+If a DB-backed active template override exists in the admin Templates tab, it
+replaces all 10 variations for that run (single-version escape hatch). With no
+active override (the default), each send picks one of the 10 local variants.
 
 ## Test send (manual)
 
