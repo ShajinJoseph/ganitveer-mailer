@@ -36,6 +36,8 @@ Children can start any time from 5 PM to 9 PM IST and have 60 minutes to finish.
 
 Participation is optional. Parents register and pay us directly. We handle the rest.
 
+One reason for parents to register now rather than later: starting this season, our live familiarisation sessions run every Sunday and are open only to parents who have already registered. Earlier sessions are not replayed or made available afterward, so the sooner a child is registered, the more of these sessions they can attend before April.
+
 Championship registration
 {register_url}
 Ally institution code  {ally_code}
