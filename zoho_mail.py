@@ -162,13 +162,26 @@ def _received_time_param(since) -> Optional[int]:
 # Zoho Mail: auth, listing, content
 # ===========================================================================
 
+# Last failure details from the auth helpers, for diagnostic callers such as
+# zoho_auth_check.py. Production sweeps ignore these and keep using the return
+# values/log lines, so behavior there is unchanged.
+LAST_TOKEN_ERROR = None
+LAST_ACCOUNT_ERRORS = []
+
+
 def refresh_access_token(account: dict):
     """Exchange the stored refresh token for an access token. None on any failure."""
+    global LAST_TOKEN_ERROR
+    LAST_TOKEN_ERROR = None
     names = (account["client_id"], account["client_secret"], account["refresh_token"])
     values = [_env(n) for n in names]
     missing = [n for n, v in zip(names, values) if not v]
     if missing:
         print(f"  ERROR: missing env var(s): {', '.join(missing)}")
+        LAST_TOKEN_ERROR = {
+            "stage": "missing_env",
+            "message": f"missing env var(s): {', '.join(missing)}",
+        }
         return None
 
     try:
@@ -184,21 +197,34 @@ def refresh_access_token(account: dict):
         )
     except Exception as e:
         print(f"  ERROR: token request failed: {e}")
+        LAST_TOKEN_ERROR = {"stage": "request_error", "message": str(e)}
         return None
 
     if resp.status_code != 200:
         print(f"  ERROR: token endpoint HTTP {resp.status_code}: {resp.text[:500]}")
+        LAST_TOKEN_ERROR = {
+            "stage": "http_error",
+            "http_status": resp.status_code,
+            "raw_body": resp.text,
+        }
         return None
 
     try:
         body = resp.json()
     except Exception:
         print("  ERROR: token response was not JSON")
+        LAST_TOKEN_ERROR = {"stage": "non_json", "raw_body": resp.text}
         return None
 
     token = body.get("access_token")
     if not token:
         print(f"  ERROR: no access_token in response (error={body.get('error', 'unknown')})")
+        LAST_TOKEN_ERROR = {
+            "stage": "no_access_token",
+            "http_status": resp.status_code,
+            "raw_body": resp.text,
+            "error": body.get("error"),
+        }
         return None
     print(f"  Token refreshed OK (scope: {body.get('scope', 'unknown')})")
     return token
@@ -206,6 +232,7 @@ def refresh_access_token(account: dict):
 
 def get_account_id(token: str):
     """Try each Zoho Mail API base until one works. Returns (account_id, working_base) or (None, None)."""
+    LAST_ACCOUNT_ERRORS.clear()
     for base in ZOHO_API_BASES:
         try:
             resp = requests.get(
@@ -217,8 +244,20 @@ def get_account_id(token: str):
                 try:
                     accounts = resp.json().get("data") or []
                 except Exception:
+                    LAST_ACCOUNT_ERRORS.append({
+                        "url": f"{base}/api/accounts",
+                        "http_status": resp.status_code,
+                        "raw_body": resp.text,
+                        "error": "response was not valid JSON",
+                    })
                     continue
                 if not accounts:
+                    LAST_ACCOUNT_ERRORS.append({
+                        "url": f"{base}/api/accounts",
+                        "http_status": resp.status_code,
+                        "raw_body": resp.text,
+                        "error": "response contained no accounts",
+                    })
                     continue
                 account_id = accounts[0].get("accountId") or accounts[0].get("account_id")
                 if account_id:
@@ -226,8 +265,17 @@ def get_account_id(token: str):
                     return account_id, base
             else:
                 print(f"  {base}/api/accounts → HTTP {resp.status_code}")
+                LAST_ACCOUNT_ERRORS.append({
+                    "url": f"{base}/api/accounts",
+                    "http_status": resp.status_code,
+                    "raw_body": resp.text,
+                })
         except Exception as e:
             print(f"  {base}/api/accounts → error: {e}")
+            LAST_ACCOUNT_ERRORS.append({
+                "url": f"{base}/api/accounts",
+                "error": str(e),
+            })
     print("  ERROR: all Zoho Mail API bases failed")
     return None, None
 

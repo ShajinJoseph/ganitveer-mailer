@@ -1,0 +1,60 @@
+# Manual Zoho OAuth credential check for ONE mailbox label (default: zone).
+# Read-only diagnostic: refresh token + account-id lookup only. No message
+# search, no DB writes, no email sends. Never runs on a schedule.
+
+name: GanitVeer Zoho Auth Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      mailbox_label:
+        description: 'ACCOUNTS label to check (outreach, reach, kits, champs, connect, info, learn, notify, zone)'
+        required: true
+        default: 'zone'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: pip install requests
+      - name: Check Zoho auth for one mailbox
+        env:
+          MAILBOX_LABEL: ${{ inputs.mailbox_label }}
+          ZOHO_CLIENT_ID_OUTREACH: ${{ secrets.ZOHO_CLIENT_ID_OUTREACH }}
+          ZOHO_CLIENT_SECRET_OUTREACH: ${{ secrets.ZOHO_CLIENT_SECRET_OUTREACH }}
+          ZOHO_REFRESH_TOKEN_OUTREACH: ${{ secrets.ZOHO_REFRESH_TOKEN_OUTREACH }}
+          ZOHO_CLIENT_ID_REACH: ${{ secrets.ZOHO_CLIENT_ID_REACH }}
+          ZOHO_CLIENT_SECRET_REACH: ${{ secrets.ZOHO_CLIENT_SECRET_REACH }}
+          ZOHO_REFRESH_TOKEN_REACH: ${{ secrets.ZOHO_REFRESH_TOKEN_REACH }}
+          ZOHO_CLIENT_ID_KITS: ${{ secrets.ZOHO_CLIENT_ID_KITS }}
+          ZOHO_CLIENT_SECRET_KITS: ${{ secrets.ZOHO_CLIENT_SECRET_KITS }}
+          ZOHO_REFRESH_TOKEN_KITS: ${{ secrets.ZOHO_REFRESH_TOKEN_KITS }}
+          ZOHO_CLIENT_ID_CHAMPS: ${{ secrets.ZOHO_CLIENT_ID_CHAMPS }}
+          ZOHO_CLIENT_SECRET_CHAMPS: ${{ secrets.ZOHO_CLIENT_SECRET_CHAMPS }}
+          ZOHO_REFRESH_TOKEN_CHAMPS: ${{ secrets.ZOHO_REFRESH_TOKEN_CHAMPS }}
+          ZOHO_CLIENT_ID_CONNECT: ${{ secrets.ZOHO_CLIENT_ID_CONNECT }}
+          ZOHO_CLIENT_SECRET_CONNECT: ${{ secrets.ZOHO_CLIENT_SECRET_CONNECT }}
+          ZOHO_REFRESH_TOKEN_CONNECT: ${{ secrets.ZOHO_REFRESH_TOKEN_CONNECT }}
+          ZOHO_CLIENT_ID_INFO: ${{ secrets.ZOHO_CLIENT_ID_INFO }}
+          ZOHO_CLIENT_SECRET_INFO: ${{ secrets.ZOHO_CLIENT_SECRET_INFO }}
+          ZOHO_REFRESH_TOKEN_INFO: ${{ secrets.ZOHO_REFRESH_TOKEN_INFO }}
+          ZOHO_CLIENT_ID_LEARN: ${{ secrets.ZOHO_CLIENT_ID_LEARN }}
+          ZOHO_CLIENT_SECRET_LEARN: ${{ secrets.ZOHO_CLIENT_SECRET_LEARN }}
+          ZOHO_REFRESH_TOKEN_LEARN: ${{ secrets.ZOHO_REFRESH_TOKEN_LEARN }}
+          ZOHO_CLIENT_ID_NOTIFY: ${{ secrets.ZOHO_CLIENT_ID_NOTIFY }}
+          ZOHO_CLIENT_SECRET_NOTIFY: ${{ secrets.ZOHO_CLIENT_SECRET_NOTIFY }}
+          ZOHO_REFRESH_TOKEN_NOTIFY: ${{ secrets.ZOHO_REFRESH_TOKEN_NOTIFY }}
+          ZOHO_CLIENT_ID_ZONE: ${{ secrets.ZOHO_CLIENT_ID_ZONE }}
+          ZOHO_CLIENT_SECRET_ZONE: ${{ secrets.ZOHO_CLIENT_SECRET_ZONE }}
+          ZOHO_REFRESH_TOKEN_ZONE: ${{ secrets.ZOHO_REFRESH_TOKEN_ZONE }}
+        run: python zoho_auth_check.py
